@@ -1,4 +1,4 @@
-import type {
+import {
   TypeNode,
   TypeLiteralNode,
   SourceModule,
@@ -43,8 +43,6 @@ import type {
 // → SCC boundary, save/restore-style). The Topaz `pos` equals the tsc
 // `getStart(sf)` recorded by convert, so positions are byte-identical to the
 // pre-migration tsc-anchored errors.
-let g_currentModule: SourceModule | undefined;
-
 // Phase 1.4c-3: TopazType is a structured tagged-union. Until 1.4c-2 we used a
 // string-union ("topaz_array_class_Box" etc.) keyed by canonical C identifier,
 // which broke on nested containers (`Array<Array<T>>`) and would have made
@@ -79,24 +77,24 @@ type TopazType =
   | { kind: "set"; elem: TopazType }
   | { kind: "class"; name: string }
   | { kind: "iface"; name: string }
-  | { kind: "dunion"; variants: readonly string[]; discriminator: string; aliasName?: string }
-  | { kind: "union"; variants: readonly TopazType[] }
-  | { kind: "fn"; params: readonly ParamInfo[]; returnType: TopazType }
+  | { kind: "dunion"; variants: Array<string>; discriminator: string; aliasName?: string }
+  | { kind: "union"; variants: Array<TopazType> }
+  | { kind: "fn"; params: Array<ParamInfo>; returnType: TopazType }
   | { kind: "iter"; elem: TopazType };
 
-const T_NUMBER: TopazType = { kind: "number" };
-const T_BOOLEAN: TopazType = { kind: "boolean" };
-const T_STRING: TopazType = { kind: "string" };
-const T_UNDEFINED: TopazType = { kind: "undefined" };
-const T_UNKNOWN: TopazType = { kind: "unknown" };
+function tNumber(): TopazType { return { kind: "number" }; }
+function tBoolean(): TopazType { return { kind: "boolean" }; }
+function tString(): TopazType { return { kind: "string" }; }
+function tUndefined(): TopazType { return { kind: "undefined" }; }
+function tUnknown(): TopazType { return { kind: "unknown" }; }
 // Phase 1.5-6 prep: `void` is only valid as a function / method return type.
 // It has no C value representation — cTypeName collapses it to `void` and
 // rejects every other position (variable annotation, container element,
 // `T | void` union, fn param, etc.). The return-statement path enforces
 // the symmetric rule (no `return expr;` from void, no `return;` from non-void).
-const T_VOID: TopazType = { kind: "void" };
+function tVoid(): TopazType { return { kind: "void" }; }
 
-const TOPAZ_THIS = "__topaz_this";
+function topazThis(): string { return "__topaz_this"; }
 
 function isScalarType(t: TopazType): boolean {
   return t.kind === "number" || t.kind === "boolean" || t.kind === "string";
@@ -108,6 +106,25 @@ function isSetType(t: TopazType): boolean { return t.kind === "set"; }
 function isClassType(t: TopazType): boolean { return t.kind === "class"; }
 function isInterfaceType(t: TopazType): boolean { return t.kind === "iface"; }
 function isUndefinedType(t: TopazType): boolean { return t.kind === "undefined"; }
+
+function hasNumberDecimalMarker(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x2e || c === 0x45 || c === 0x65) return true;
+  }
+  return false;
+}
+
+function stringLessThan(a: string, b: string): boolean {
+  const n = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < n; i++) {
+    const ac = a.charCodeAt(i);
+    const bc = b.charCodeAt(i);
+    if (ac < bc) return true;
+    if (ac > bc) return false;
+  }
+  return a.length < b.length;
+}
 
 function classNameOf(t: TopazType): string | undefined {
   return t.kind === "class" ? t.name : undefined;
@@ -135,7 +152,7 @@ function interfaceOf(name: string): TopazType {
 function isReferenceType(t: TopazType): boolean {
   if (t.kind === "union") {
     const nonUndef = t.variants.filter((v) => v.kind !== "undefined");
-    if (nonUndef.length === 1) return isReferenceType(nonUndef[0]!);
+    if (nonUndef.length === 1) return isReferenceType(nonUndef[0]);
     return false;
   }
   return isArrayType(t) || isMapType(t) || isSetType(t) || isClassType(t);
@@ -144,7 +161,11 @@ function isReferenceType(t: TopazType): boolean {
 // Phase 1.5-3b: helpers for union/undefined.
 function containsUndefined(t: TopazType): boolean {
   if (t.kind === "undefined") return true;
-  if (t.kind === "union") return t.variants.some(isUndefinedType);
+  if (t.kind === "union") {
+    for (const variant of t.variants) {
+      if (isUndefinedType(variant)) return true;
+    }
+  }
   return false;
 }
 
@@ -153,7 +174,10 @@ function containsUndefined(t: TopazType): boolean {
 function withoutUndefined(t: TopazType): TopazType | undefined {
   if (t.kind === "undefined") return undefined;
   if (t.kind !== "union") return t;
-  const rest = t.variants.filter((v) => v.kind !== "undefined");
+  const rest: TopazType[] = [];
+  for (const variant of t.variants) {
+    if (variant.kind !== "undefined") rest.push(variant);
+  }
   if (rest.length === 0) return undefined;
   return makeUnion(rest);
 }
@@ -163,8 +187,16 @@ function withoutUndefined(t: TopazType): TopazType | undefined {
 // `Point | undefined` and `Circle` do not.
 function typesOverlap(a: TopazType, b: TopazType): boolean {
   if (typeEq(a, b)) return true;
-  if (a.kind === "union") return a.variants.some((v) => typesOverlap(v, b));
-  if (b.kind === "union") return b.variants.some((v) => typesOverlap(a, v));
+  if (a.kind === "union") {
+    for (const variant of a.variants) {
+      if (typesOverlap(variant, b)) return true;
+    }
+  }
+  if (b.kind === "union") {
+    for (const variant of b.variants) {
+      if (typesOverlap(a, variant)) return true;
+    }
+  }
   return false;
 }
 
@@ -216,70 +248,13 @@ function setOf(elem: TopazType): TopazType | undefined {
 // Structural equality. Replaces the old string `===` comparisons; do not use
 // `===` directly on TopazType (objects compare by reference).
 function typeEq(a: TopazType, b: TopazType): boolean {
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "number":
-    case "boolean":
-    case "string":
-    case "undefined":
-    case "unknown":
-    case "void":
-      return true;
-    case "string_literal":
-      return a.value === (b as Extract<TopazType, { kind: "string_literal" }>).value;
-    case "array":
-      return typeEq(a.elem, (b as Extract<TopazType, { kind: "array" }>).elem);
-    case "map": {
-      const bm = b as Extract<TopazType, { kind: "map" }>;
-      return typeEq(a.key, bm.key) && typeEq(a.value, bm.value);
-    }
-    case "set":
-      return typeEq(a.elem, (b as Extract<TopazType, { kind: "set" }>).elem);
-    case "class":
-      return a.name === (b as Extract<TopazType, { kind: "class" }>).name;
-    case "iface":
-      return a.name === (b as Extract<TopazType, { kind: "iface" }>).name;
-    case "dunion": {
-      const bd = b as Extract<TopazType, { kind: "dunion" }>;
-      if (a.aliasName !== undefined || bd.aliasName !== undefined) {
-        return a.aliasName !== undefined && a.aliasName === bd.aliasName;
-      }
-      if (a.discriminator !== bd.discriminator) return false;
-      if (a.variants.length !== bd.variants.length) return false;
-      for (let i = 0; i < a.variants.length; i++) {
-        if (a.variants[i] !== bd.variants[i]) return false;
-      }
-      return true;
-    }
-    case "union": {
-      const bu = b as Extract<TopazType, { kind: "union" }>;
-      if (a.variants.length !== bu.variants.length) return false;
-      // variants are canonical-sorted by makeUnion, so positional compare.
-      for (let i = 0; i < a.variants.length; i++) {
-        if (!typeEq(a.variants[i]!, bu.variants[i]!)) return false;
-      }
-      return true;
-    }
-    case "fn": {
-      // Phase 1.5-3.5e: positional param comparison; param names are
-      // informational only. Two fn types are equal when arity matches, each
-      // param type is equal positionally, and return types are equal.
-      const bf = b as Extract<TopazType, { kind: "fn" }>;
-      if (a.params.length !== bf.params.length) return false;
-      for (let i = 0; i < a.params.length; i++) {
-        if (!typeEq(a.params[i]!.type, bf.params[i]!.type)) return false;
-      }
-      return typeEq(a.returnType, bf.returnType);
-    }
-    case "iter":
-      return typeEq(a.elem, (b as Extract<TopazType, { kind: "iter" }>).elem);
-  }
+  return typeIdent(a) === typeIdent(b);
 }
 
 // Phase 1.5-3b: build a union, flattening nested unions, deduplicating by
 // typeKey, and sorting variants for canonical comparison. Single-variant
 // "unions" collapse to the inner type. Throws on empty input.
-function makeUnion(variants: readonly TopazType[]): TopazType {
+function makeUnion(variants: Array<TopazType>): TopazType {
   const flat: TopazType[] = [];
   for (const v of variants) {
     if (v.kind === "union") {
@@ -290,13 +265,21 @@ function makeUnion(variants: readonly TopazType[]): TopazType {
   }
   const dedup = new Map<string, TopazType>();
   for (const v of flat) dedup.set(typeKey(v), v);
-  const sorted = Array.from(dedup.values()).sort((a, b) => {
-    const ka = typeKey(a);
-    const kb = typeKey(b);
-    return ka < kb ? -1 : ka > kb ? 1 : 0;
-  });
-  if (sorted.length === 0) throw new Error("makeUnion: empty variants");
-  if (sorted.length === 1) return sorted[0]!;
+  const sorted: TopazType[] = [];
+  for (const v of dedup.values()) sorted.push(v);
+  for (let i = 1; i < sorted.length; i++) {
+    const item = sorted[i];
+    const itemKey = typeKey(item);
+    let j = i - 1;
+    while (j >= 0) {
+      if (!stringLessThan(itemKey, typeKey(sorted[j]))) break;
+      sorted[j + 1] = sorted[j];
+      j--;
+    }
+    sorted[j + 1] = item;
+  }
+  if (sorted.length === 0) throw new CodegenError(0, false, "makeUnion: empty variants");
+  if (sorted.length === 1) return sorted[0];
   return { kind: "union", variants: sorted };
 }
 
@@ -328,9 +311,9 @@ function elemTag(t: TopazType): string {
       // `topaz_set_dunion_A_or_B` mangle is unique per variant set.
       return typeIdent(t).slice("topaz_".length);
     case "undefined":
-      throw new Error("elemTag: bare undefined cannot be a container element");
+      throw new CodegenError(0, false, "elemTag: bare undefined cannot be a container element");
     case "union":
-      throw new Error(`elemTag: union ${typeIdent(t)} cannot be a container element (1.5-3b)`);
+      throw new CodegenError(0, false, `elemTag: union ${typeIdent(t)} cannot be a container element (1.5-3b)`);
     case "fn":
       // Phase 1.5-3.5g-array-fn: fn elems are tagged like classes (the
       // arity-prefixed identifier from typeIdent stripped of `topaz_`).
@@ -340,15 +323,15 @@ function elemTag(t: TopazType): string {
       // Phase 1.5-3.5g-iterator: Iterator<T> values are single-pass and own
       // arena-allocated state — storing them in Array / Map / Set would need
       // ownership semantics we don't model. Always reject at container site.
-      throw new Error(`elemTag: iterator type ${typeIdent(t)} cannot be a container element (1.5-3.5g)`);
+      throw new CodegenError(0, false, `elemTag: iterator type ${typeIdent(t)} cannot be a container element (1.5-3.5g)`);
     default:
-      throw new Error(`elemTag: container element kind=${(t as TopazType).kind} is unsupported (no nested containers yet)`);
+      throw new CodegenError(0, false, "elemTag: unsupported container element kind (no nested containers yet)");
   }
 }
 
 function scalarTag(t: TopazType): string {
   if (t.kind !== "number" && t.kind !== "boolean" && t.kind !== "string") {
-    throw new Error(`scalarTag: expected scalar, got kind=${t.kind}`);
+    throw new CodegenError(0, false, `scalarTag: expected scalar, got kind=${t.kind}`);
   }
   return t.kind;
 }
@@ -357,17 +340,17 @@ function scalarTag(t: TopazType): string {
 // `topaz_array_<short>_push`). Each matches the substring after the container
 // prefix from the pre-1.4c-3 string union.
 function arrayShortName(t: TopazType): string {
-  if (t.kind !== "array") throw new Error(`arrayShortName: not an array, kind=${t.kind}`);
+  if (t.kind !== "array") throw new CodegenError(0, false, `arrayShortName: not an array, kind=${t.kind}`);
   return elemTag(t.elem);
 }
 
 function mapShortName(t: TopazType): string {
-  if (t.kind !== "map") throw new Error(`mapShortName: not a map, kind=${t.kind}`);
+  if (t.kind !== "map") throw new CodegenError(0, false, `mapShortName: not a map, kind=${t.kind}`);
   return `${scalarTag(t.key)}_${elemTag(t.value)}`;
 }
 
 function setShortName(t: TopazType): string {
-  if (t.kind !== "set") throw new Error(`setShortName: not a set, kind=${t.kind}`);
+  if (t.kind !== "set") throw new CodegenError(0, false, `setShortName: not a set, kind=${t.kind}`);
   return elemTag(t.elem);
 }
 
@@ -402,19 +385,35 @@ function typeIdent(t: TopazType): string {
     case "iface":
       return `topaz_iface_${t.name}`;
     case "dunion":
-      if (t.aliasName !== undefined) return `topaz_dunion_${t.aliasName}`;
-      return `topaz_dunion_${[...t.variants].sort().join("_or_")}`;
+      const aliasName = t.aliasName;
+      if (aliasName !== undefined) return `topaz_dunion_${aliasName}`;
+      const dunionVariants: string[] = [];
+      for (const v of t.variants) dunionVariants.push(v);
+      for (let i = 1; i < dunionVariants.length; i++) {
+        const item = dunionVariants[i];
+        let j = i - 1;
+        while (j >= 0) {
+          if (!stringLessThan(item, dunionVariants[j])) break;
+          dunionVariants[j + 1] = dunionVariants[j];
+          j--;
+        }
+        dunionVariants[j + 1] = item;
+      }
+      return `topaz_dunion_${dunionVariants.join("_or_")}`;
     case "union":
-      return `topaz_union_${t.variants.map((v) => typeIdent(v).slice("topaz_".length)).join("_or_")}`;
-    case "fn": {
+      const unionVariantIds: string[] = [];
+      for (const v of t.variants) unionVariantIds.push(typeIdent(v).slice("topaz_".length));
+      return `topaz_union_${unionVariantIds.join("_or_")}`;
+    case "fn":
       // Phase 1.5-3.5e: arity prefix `a<N>` keeps different-arity signatures
       // unambiguous even when param mangling contains `__`; the `__to__`
       // separator splits param list from return type.
-      const paramIds = t.params.map((p) => typeIdent(p.type).slice("topaz_".length)).join("__");
+      const paramIdParts: string[] = [];
+      for (const p of t.params) paramIdParts.push(typeIdent(p.type).slice("topaz_".length));
+      const paramIds = paramIdParts.join("__");
       const retId = typeIdent(t.returnType).slice("topaz_".length);
       const paramSection = paramIds.length > 0 ? `__${paramIds}` : "";
       return `topaz_fn_a${t.params.length}${paramSection}__to__${retId}`;
-    }
     case "iter":
       return `topaz_iter_${elemTag(t.elem)}`;
   }
@@ -461,7 +460,7 @@ function isBuiltinName(name: string): boolean {
 // narrowing strips the undefined variant.
 function cTypeName(t: TopazType): string {
   if (t.kind === "undefined") {
-    throw new Error("cTypeName: bare `undefined` has no C representation (only `T | undefined` does)");
+    throw new CodegenError(0, false, "cTypeName: bare `undefined` has no C representation (only `T | undefined` does)");
   }
   // Phase 1.5-6 prep: `void` has no C value representation. cTypeName is the
   // value-type helper; return-type slots use cReturnTypeName below, which
@@ -471,7 +470,7 @@ function cTypeName(t: TopazType): string {
   // a CodegenError by the upstream check, but throwing here keeps the
   // invariant explicit.
   if (t.kind === "void") {
-    throw new Error("cTypeName: `void` is only valid as a function / method return type");
+    throw new CodegenError(0, false, "cTypeName: `void` is only valid as a function / method return type");
   }
   // Phase 1.5-3f: `unknown` is only legal as a catch binding annotation, where
   // the throw payload is `void *`. Narrowing via `instanceof` casts to the
@@ -486,11 +485,14 @@ function cTypeName(t: TopazType): string {
     return typeIdent(t);
   }
   if (t.kind === "union") {
-    const nonUndef = t.variants.filter((v) => v.kind !== "undefined");
-    if (nonUndef.length !== 1) {
-      throw new Error(`cTypeName: union ${typeIdent(t)} is not \`T | undefined\` (1.5-3b only supports T | undefined)`);
+    const nonUndef: TopazType[] = [];
+    for (const variant of t.variants) {
+      if (variant.kind !== "undefined") nonUndef.push(variant);
     }
-    const inner = nonUndef[0]!;
+    if (nonUndef.length !== 1) {
+      throw new CodegenError(0, false, `cTypeName: union ${typeIdent(t)} is not \`T | undefined\` (1.5-3b only supports T | undefined)`);
+    }
+    const inner = nonUndef[0];
     if (isScalarType(inner)) {
       return `topaz_opt_${inner.kind}`;
     }
@@ -499,9 +501,7 @@ function cTypeName(t: TopazType): string {
     // is the absent sentinel — identical shape to iface | undefined, so the
     // C representation for `dunion | undefined` is just the dunion struct.
     if (!isReferenceType(inner) && inner.kind !== "iface" && inner.kind !== "dunion") {
-      throw new Error(
-        `cTypeName: \`T | undefined\` requires T to be a scalar, reference (array/map/set/class), interface, or dunion; got ${typeIdent(inner)}`,
-      );
+      throw new CodegenError(0, false, `cTypeName: \`T | undefined\` requires T to be a scalar, reference (array/map/set/class), interface, or dunion; got ${typeIdent(inner)}`);
     }
     return cTypeName(inner);
   }
@@ -540,7 +540,7 @@ function isScalarOptUnion(t: TopazType): boolean {
 function iterContainerTag(t: TopazType): string {
   if (isMapType(t)) return `map_${mapShortName(t)}`;
   if (isSetType(t)) return `set_${setShortName(t)}`;
-  throw new Error(`iterContainerTag: unsupported container kind=${t.kind}`);
+  throw new CodegenError(0, false, `iterContainerTag: unsupported container kind=${t.kind}`);
 }
 
 // Phase 1.5-3.5g-iterator: C expression for the "value to return when done"
@@ -553,62 +553,73 @@ function zeroValueOfElem(elem: TopazType): string {
   if (elem.kind === "string") return `(topaz_string){ "", 0 }`;
   if (isClassType(elem)) return `(${cTypeName(elem)})NULL`;
   if (isInterfaceType(elem)) return `(${cTypeName(elem)}){ NULL, NULL }`;
-  throw new Error(`zeroValueOfElem: unsupported ${typeIdent(elem)}`);
+  throw new CodegenError(0, false, `zeroValueOfElem: unsupported ${typeIdent(elem)}`);
 }
 
 type Binding = { type: TopazType; isConst: boolean };
+type AliasInfo = {
+  body: TypeNode;
+  sf: SourceModule;
+  resolved?: TopazType;
+  resolving: boolean;
+  recursive: boolean;
+};
+type IterNextInfo = {
+  containerType: TopazType;
+  source: string;
+  elemType: TopazType;
+  field: string;
+};
+type SwitchGroup = { conds: Array<Expr>; body: Array<Stmt> };
+type DunionTopazType = { kind: "dunion"; variants: Array<string>; discriminator: string; aliasName?: string };
+type FnTopazType = { kind: "fn"; params: Array<ParamInfo>; returnType: TopazType };
+type IterTopazType = { kind: "iter"; elem: TopazType };
 
 // Phase 1.5-6e-4: resolve a byte offset to 0-based { line, col } using the
 // module's lineStarts table (the byte offset of each line start). Mirrors
 // ts.SourceFile.getLineAndCharacterOfPosition so `file:line:col` diagnostics
 // stay byte-identical after the tsc dependency is dropped.
-function posToLineCol(module: SourceModule, pos: number): { line: number; col: number } {
+function codegenPosToLineCol(module: SourceModule, pos: number): { line: number; col: number } {
   const starts = module.lineStarts;
-  let lo = 0;
-  let hi = starts.length - 1;
-  let line = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (starts[mid]! <= pos) {
-      line = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
+  let lineIndex = 0;
+  for (let i = 0; i < starts.length; i++) {
+    if (starts[i] > pos) {
+      break;
     }
+    lineIndex = i;
   }
-  return { line, col: pos - starts[line]! };
+  return { line: lineIndex, col: pos - starts[lineIndex] };
 }
 
-class CodegenError extends Error {
-  // Phase 1.5-6e-4: accept a Topaz node `{ pos }` (resolved against the ambient
-  // SourceModule's lineStarts) or an already-formatted `file:line:col: message`
-  // string. The string form lets the type machine — which walks Topaz `TypeNode`
-  // that don't carry their module — build positions via `Emitter.typeErr`.
-  constructor(nodeOrFormatted: { pos: number } | string, message?: string) {
-    if (typeof nodeOrFormatted === "string") {
-      super(nodeOrFormatted);
-      return;
-    }
-    const module = g_currentModule;
-    if (module) {
-      const { line, col } = posToLineCol(module, nodeOrFormatted.pos);
-      super(`${module.filePath}:${line + 1}:${col + 1}: ${message}`);
+export class CodegenError {
+  message: string = "";
+
+  // Phase 1.5-6e-4: accept a Topaz byte position (resolved against the ambient
+  // SourceModule's lineStarts) or an already-formatted / positionless message
+  // by passing `hasPos = false`.
+  constructor(pos: number, hasPos: boolean, message: string) {
+    if (hasPos) {
+      this.message = `${pos}: ${message}`;
     } else {
-      super(message ?? "");
+      this.message = message;
     }
   }
 }
 
-function unsupported(node: { kind: string; pos: number }, what: string): never {
-  throw new CodegenError(node, `unsupported ${what} (${node.kind})`);
+function unsupported(node: { kind: string; pos: number }, what: string): CodegenError {
+  return new CodegenError((node).pos, true, `unsupported ${what} (${node.kind})`);
+}
+
+class ScopeFrame {
+  bindings: Map<string, Binding> = new Map<string, Binding>();
+  narrowings: Map<string, TopazType> = new Map<string, TopazType>();
 }
 
 class Scope {
-  private stack: Map<string, Binding>[] = [new Map()];
+  private stack: Array<ScopeFrame> = [new ScopeFrame()];
   // Phase 1.5-3d: parallel narrowing overlay. Each frame holds optional
   // narrowed types for already-declared identifiers; lookup prefers the
   // innermost narrowing at-or-above the binding's frame.
-  private narrowings: Map<string, TopazType>[] = [new Map()];
   // Phase 1.5-3.5e: arrow function bodies push a barrier so their identifier
   // lookups don't accidentally pierce through to outer locals — captures must
   // route through the env struct instead. The barrier records the frame index
@@ -617,13 +628,11 @@ class Scope {
   private barriers: number[] = [];
 
   push(): void {
-    this.stack.push(new Map());
-    this.narrowings.push(new Map());
+    this.stack.push(new ScopeFrame());
   }
 
   pop(): void {
     this.stack.pop();
-    this.narrowings.pop();
   }
 
   pushBarrier(): void {
@@ -638,22 +647,22 @@ class Scope {
   // redeclaration error never fires in practice (recordAnonClass guarantees
   // unique anon-class field names), so it keeps its historical position-less
   // message; `_node` is retained only as the diagnostic-anchor slot.
-  declare(name: string, type: TopazType, isConst: boolean, _node: { pos: number }): void {
-    const top = this.stack[this.stack.length - 1]!;
-    if (top.has(name)) {
-      throw new CodegenError(`redeclaration of '${name}'`);
+  declare(name: string, bindingType: TopazType, isConst: boolean, _node: { pos: number }): void {
+    const top = this.stack[this.stack.length - 1];
+    if (top.bindings.has(name)) {
+      throw new CodegenError(0, false, `redeclaration of '${name}'`);
     }
-    top.set(name, { type, isConst });
+    top.bindings.set(name, { type: bindingType, isConst });
   }
 
   lookup(name: string): Binding | undefined {
-    const floor = this.barriers.length > 0 ? this.barriers[this.barriers.length - 1]! : 0;
+    const floor = this.barriers.length > 0 ? this.barriers[this.barriers.length - 1] : 0;
     for (let i = this.stack.length - 1; i >= floor; i--) {
-      const b = this.stack[i]!.get(name);
-      if (b) {
-        for (let j = this.narrowings.length - 1; j >= i; j--) {
-          const n = this.narrowings[j]!.get(name);
-          if (n) return { type: n, isConst: b.isConst };
+      const b = this.stack[i].bindings.get(name);
+      if (b !== undefined) {
+        for (let j = this.stack.length - 1; j >= i; j--) {
+          const n = this.stack[j].narrowings.get(name);
+          if (n !== undefined) return { type: n, isConst: b.isConst };
         }
         return b;
       }
@@ -666,10 +675,10 @@ class Scope {
   // the C representation (for scalar opt structs, narrowed reads append
   // `.value` while assignments target the whole struct).
   lookupBase(name: string): Binding | undefined {
-    const floor = this.barriers.length > 0 ? this.barriers[this.barriers.length - 1]! : 0;
+    const floor = this.barriers.length > 0 ? this.barriers[this.barriers.length - 1] : 0;
     for (let i = this.stack.length - 1; i >= floor; i--) {
-      const b = this.stack[i]!.get(name);
-      if (b) return b;
+      const b = this.stack[i].bindings.get(name);
+      if (b !== undefined) return b;
     }
     return undefined;
   }
@@ -690,11 +699,11 @@ class Scope {
   // through `captureContext`.
   lookupAcrossBarrier(name: string): Binding | undefined {
     for (let i = this.stack.length - 1; i >= 0; i--) {
-      const b = this.stack[i]!.get(name);
-      if (b) {
-        for (let j = this.narrowings.length - 1; j >= i; j--) {
-          const n = this.narrowings[j]!.get(name);
-          if (n) return { type: n, isConst: b.isConst };
+      const b = this.stack[i].bindings.get(name);
+      if (b !== undefined) {
+        for (let j = this.stack.length - 1; j >= i; j--) {
+          const n = this.stack[j].narrowings.get(name);
+          if (n !== undefined) return { type: n, isConst: b.isConst };
         }
         return b;
       }
@@ -705,8 +714,8 @@ class Scope {
   // Phase 1.5-3d: install a narrowed type for an existing identifier on the
   // current top frame. Caller is responsible for pushing a new frame first
   // (typically via `push()` before entering an if-branch).
-  narrow(name: string, type: TopazType): void {
-    this.narrowings[this.narrowings.length - 1]!.set(name, type);
+  narrow(name: string, narrowedType: TopazType): void {
+    this.stack[this.stack.length - 1].narrowings.set(name, narrowedType);
   }
 }
 
@@ -720,9 +729,9 @@ class Scope {
 // surface — see `typeEq` for the `fn` case).
 type ParamInfo = { name: string; type: TopazType; isOptional: boolean };
 
-function requiredParamCount(params: readonly ParamInfo[]): number {
+function requiredParamCount(params: Array<ParamInfo>): number {
   let n = params.length;
-  while (n > 0 && params[n - 1]!.isOptional) n--;
+  while (n > 0 && params[n - 1].isOptional) n--;
   return n;
 }
 
@@ -769,7 +778,7 @@ type ClassInfo = {
   // Phase 1.5-6e-3: user classes carry the Topaz `ClassDecl`.
   decl: ClassDecl | TypeLiteralNode;
   // Phase 1.5-6e-3: declaring module's SourceFile, used as the ambient position
-  // oracle (g_currentModule / currentTypeModule) while emitting ctor / method bodies and
+  // oracle (currentTypeModule) while emitting ctor / method bodies and
   // field initializers. `undefined` for anon classes synthesized from a
   // TypeLiteral (no user body, so the SCC is never entered for them).
   sf: SourceModule | undefined;
@@ -850,17 +859,19 @@ function mangleTypeArg(t: TopazType): string {
   return typeIdent(t).slice("topaz_".length);
 }
 
-function mangleMonomorph(origName: string, args: readonly TopazType[]): string {
-  return `${origName}__${args.map(mangleTypeArg).join("__")}`;
+function mangleMonomorph(origName: string, args: Array<TopazType>): string {
+  const parts: string[] = [];
+  for (const arg of args) parts.push(mangleTypeArg(arg));
+  return `${origName}__${parts.join("__")}`;
 }
 
 class Emitter {
-  private scope = new Scope();
-  private functionSigs = new Map<string, FunctionSig>();
-  private classes = new Map<string, ClassInfo>();
-  private interfaces = new Map<string, InterfaceInfo>();
-  private currentClass: string | undefined;
-  private currentReturnType: TopazType | undefined;
+  private scope: Scope = new Scope();
+  private functionSigs: Map<string, FunctionSig> = new Map<string, FunctionSig>();
+  private classes: Map<string, ClassInfo> = new Map<string, ClassInfo>();
+  private interfaces: Map<string, InterfaceInfo> = new Map<string, InterfaceInfo>();
+  private currentClass: string | undefined = undefined;
+  private currentReturnType: TopazType | undefined = undefined;
   // Phase 1.5-6e-2: enclosing-construct stack for `continue` validation. Topaz
   // nodes carry no `.parent`, so we maintain the loop / switch nesting context
   // explicitly: a `"loop"` frame is pushed around while / do / for / for-of
@@ -868,7 +879,7 @@ class Emitter {
   // is a function boundary and resets the stack (save / clear / restore).
   // On a `continue`: empty stack → outside a loop; top is `"switch"` → inside
   // switch (lowers to do/while(0)); top is `"loop"` → allowed.
-  private loopCtx: Array<"loop" | "switch"> = [];
+  private loopCtx: Array<string> = [];
   // Phase 1.5-X: number of `try` frames currently live on the C stack within
   // the function being emitted (incremented only around a try *body*, not the
   // catch body — topaz_throw / the normal-path pop already removed the frame by
@@ -876,48 +887,48 @@ class Emitter {
   // `topaz_try_pop()` calls before the C return so the frame stack stays
   // balanced. Reset to 0 at every function boundary (nested fn/arrow returns
   // don't cross the outer try).
-  private liveTryFrames = 0;
-  private switchCounter = 0;
-  private tmpCounter = 0;
+  private liveTryFrames: number = 0;
+  private switchCounter: number = 0;
+  private tmpCounter: number = 0;
   // Phase 1.4c-1a: each Array<class>/Array<interface> referenced in user code
   // gets a TOPAZ_ARRAY_DEFINE() expansion in the generated C, since the runtime
   // header only preexpands the scalar monomorphs. Keyed by typeKey() so we
   // de-duplicate structurally (TopazType objects compare by reference).
-  private arrayMonomorphs = new Map<string, TopazType>();
+  private arrayMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
   // Phase 1.5-3.5g-array-fn: Array<fn> monomorphs live in a separate slot
   // because the TOPAZ_ARRAY_DEFINE expansion references the fn typedef, which
   // is itself emitted after the regular container slot. Splitting them keeps
   // the existing slot ordering invariants intact (container monomorphs ->
   // arrayJoinHelpers -> iter -> fn typedef -> Array<fn> container).
-  private arrayFnMonomorphs = new Map<string, TopazType>();
+  private arrayFnMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
   // Phase 1.5-3.5f-join: Array monomorphs that need a per-(elem) `_join` helper
   // emitted. Keyed by typeKey() of the Array<elem> type. Helpers are generated
   // for scalar elems (number / boolean / string) only; class / iface / nested
   // container elems are rejected at the call site so they never land here.
-  private arrayJoinMonomorphs = new Map<string, TopazType>();
+  private arrayJoinMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
   // Phase 1.4c-1b: same idea for Map<K, class|interface> and Set<class|interface>.
   // Maps are tracked by full (K, V) tuple so we get one expansion per combo.
-  private mapMonomorphs = new Map<string, TopazType>();
-  private setMonomorphs = new Map<string, TopazType>();
+  private mapMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
+  private setMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
   // Phase 1.5-3e: discriminated class unions like `Circle | Square` are
   // emitted as a fat pointer `{ topaz_string kind; void *data; }`. Recorded
   // when typeFromAnnotation lowers the union, expanded in the container slot.
-  private dunionMonomorphs = new Map<string, TopazType>();
+  private dunionMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
   // Phase 1.4c-2: generic function declarations (registered but not signed
   // until a call site supplies type arguments), realized monomorphs keyed by
   // mangled name, and a worklist for monomorphs whose body still needs to be
   // emitted. typeParamScope binds the active substitution while emitting a
   // monomorph body (or while resolving its signature).
-  private genericFunctions = new Map<string, GenericFunctionInfo>();
-  private genericMonomorphs = new Map<string, MonomorphInfo>();
+  private genericFunctions: Map<string, GenericFunctionInfo> = new Map<string, GenericFunctionInfo>();
+  private genericMonomorphs: Map<string, MonomorphInfo> = new Map<string, MonomorphInfo>();
   private genericWorklist: string[] = [];
-  private typeParamScope: Map<string, TopazType> | undefined;
+  private typeParamScope: Map<string, TopazType> | undefined = undefined;
   // Phase 1.4c-3: generic class declarations and their realized monomorphs.
   // The mangled name (e.g. "Box__number") is the key into `this.classes` for
   // the substituted ClassInfo; the worklist accumulates monomorphs whose
   // typedef/struct/methods still need to be emitted in the late slots.
-  private genericClasses = new Map<string, GenericClassInfo>();
-  private classMonomorphs = new Map<string, ClassMonomorphInfo>();
+  private genericClasses: Map<string, GenericClassInfo> = new Map<string, GenericClassInfo>();
+  private classMonomorphs: Map<string, ClassMonomorphInfo> = new Map<string, ClassMonomorphInfo>();
   private classMonomorphWorklist: string[] = [];
   // Phase 1.5-6 prep: `type X = T;` declarations. The RHS is parsed lazily on
   // first reference so a forward-declared alias works; `resolving` flips on
@@ -936,43 +947,35 @@ class Emitter {
   // the converted `TypeAliasDecl.body`) and `sf` (for error positions when
   // resolving the body, which may live in a different module than the reference
   // site). The original `decl` anchor was never read and is dropped.
-  private typeAliases = new Map<
-    string,
-    {
-      body: TypeNode;
-      sf: SourceModule;
-      resolved?: TopazType;
-      resolving: boolean;
-      recursive: boolean;
-    }
-  >();
+  private typeAliases: Map<string, AliasInfo> = new Map<string, AliasInfo>();
   // Phase 1.5-6 prep #14: TypeLiteralNode -> mangled anon class name. Populated
   // by preAllocateRecursiveAnons() walking the bodies of recursive aliases. A
   // hit in typeFromAnnotation's TypeLiteralNode branch returns classOf(name)
   // directly without recomputing the structural key (since fields aren't
   // resolved yet at first reference and the canonical key would mismatch).
-  private preAllocatedAnons = new Map<TypeLiteralNode, string>();
+  private preAllocatedAnonNodes: Array<TypeLiteralNode> = [];
+  private preAllocatedAnonNames: Array<string> = [];
   // Phase 1.5-6e-1: the SourceFile each pre-allocated Topaz `TypeLiteralNode`
   // was converted from, so `fillPreAllocatedAnonFields` can position its
   // diagnostics (the Topaz node carries `pos` but not its file).
-  private preAllocatedAnonSf = new Map<TypeLiteralNode, SourceModule>();
+  private preAllocatedAnonSfs: Array<SourceModule> = [];
   // Phase 1.5-6e-1: the SourceFile of the Topaz type tree currently being
   // lowered by `typeFromAnnotation` (and the helpers it calls). Set/restored at
   // every `typeFromAnnotation` entry so `typeErr` can turn a Topaz node's `pos`
   // into `file:line:col`. Undefined outside type-machine execution.
-  private currentTypeModule: SourceModule | undefined;
+  private currentTypeModule: SourceModule | undefined = undefined;
   // Phase 1.5-3.5e: each arrow expression lowers to (a) a static C function
   // `__topaz_arrow_<N>` and (b) optionally an env struct `__topaz_env_<N>`
   // for its captures. arrowDefLines accumulates both halves in source order
   // and is spliced into the arrowDefSlot at end of emit(). captureContext is
   // active only while emitting an arrow body — body identifier lookups
   // consult it after scope.lookup fails.
-  private arrowCounter = 0;
+  private arrowCounter: number = 0;
   private arrowFwdLines: string[] = [];
   private arrowDefLines: string[] = [];
   private captureContext:
     | { envType: string; envIsEmpty: boolean; captures: Map<string, TopazType> }
-    | undefined;
+    | undefined = undefined;
 
   private recordArrayMonomorph(t: TopazType): void {
     if (!isArrayType(t)) return;
@@ -1023,8 +1026,8 @@ class Emitter {
   // carries a positional all-fields constructor (`decl: undefined` + params
   // in sorted order); emitConstructorDefinition has a branch to fill that
   // ctor body with per-param `this->f = f;` writes.
-  private anonClassByKey = new Map<string, string>(); // canonical key -> mangled name
-  private anonClassCounter = 0;
+  private anonClassByKey: Map<string, string> = new Map<string, string>(); // canonical key -> mangled name
+  private anonClassCounter: number = 0;
   private recordAnonClass(
     fields: Map<string, TopazType>,
     optionalFields: Set<string>,
@@ -1034,19 +1037,35 @@ class Emitter {
     // `{ a?: number }` are *not* deduped to the same anon class (the latter has
     // `a: number | undefined`, so field type already differs — but make it
     // explicit so future field-type changes can't accidentally collapse them).
-    const sorted = [...fields.keys()].sort();
-    const key = sorted
-      .map((f) => `${f}${optionalFields.has(f) ? "?" : ""}:${typeIdent(fields.get(f)!)}`)
-      .join(",");
+    const sorted: string[] = [];
+    for (const f of fields.keys()) sorted.push(f);
+    for (let i = 1; i < sorted.length; i++) {
+      const item = sorted[i];
+      let j = i - 1;
+      while (j >= 0) {
+        if (!stringLessThan(item, sorted[j])) break;
+        sorted[j + 1] = sorted[j];
+        j--;
+      }
+      sorted[j + 1] = item;
+    }
+    const keyParts: string[] = [];
+    for (const f of sorted) {
+      keyParts.push(`${f}${optionalFields.has(f) ? "?" : ""}:${typeIdent(fields.get(f)!)}`);
+    }
+    const key = keyParts.join(",");
     const existing = this.anonClassByKey.get(key);
-    if (existing) return existing;
+    if (existing !== undefined) return existing;
     const mangled = `anon_${this.anonClassCounter++}`;
     this.anonClassByKey.set(key, mangled);
-    const params: ParamInfo[] = sorted.map((f) => ({
-      name: f,
-      type: fields.get(f)!,
-      isOptional: optionalFields.has(f),
-    }));
+    const params: ParamInfo[] = [];
+    for (const f of sorted) {
+      params.push({
+        name: f,
+        type: fields.get(f)!,
+        isOptional: optionalFields.has(f),
+      });
+    }
     const fieldsOrdered = new Map<string, TopazType>();
     for (const f of sorted) fieldsOrdered.set(f, fields.get(f)!);
     const info: ClassInfo = {
@@ -1057,12 +1076,13 @@ class Emitter {
       ctor: { params, decl: undefined },
       methods: new Map(),
       implements: [],
-      optionalFields: new Set(optionalFields),
+      optionalFields: new Set(),
       decl: anchor,
       // Anon classes carry no user ctor / method body, so `sf` is only a best-
       // effort anchor; the ambient type-resolution SourceFile is the closest fit.
       sf: this.currentTypeModule,
     };
+    for (const f of optionalFields.keys()) info.optionalFields.add(f);
     this.classes.set(mangled, info);
     // Reuse the generic-class monomorph worklist so the struct / signature /
     // definition lands in the same emit slots used for `Box<number>` etc.
@@ -1079,7 +1099,38 @@ class Emitter {
   }
 
   private isAnonClassName(name: string): boolean {
-    return /^anon_\d+$/.test(name);
+    if (!name.startsWith("anon_")) return false;
+    if (name.length === 5) return false;
+    for (let i = 5; i < name.length; i++) {
+      const c = name.charCodeAt(i);
+      if (c < 0x30 || c > 0x39) return false;
+    }
+    return true;
+  }
+
+  private preAllocatedAnonIndex(node: TypeLiteralNode): number {
+    for (let i = 0; i < this.preAllocatedAnonNodes.length; i++) {
+      if (this.preAllocatedAnonNodes[i] === node) return i;
+    }
+    return -1;
+  }
+
+  private getPreAllocatedAnonName(node: TypeLiteralNode): string | undefined {
+    const index = this.preAllocatedAnonIndex(node);
+    if (index < 0) return undefined;
+    return this.preAllocatedAnonNames[index];
+  }
+
+  private setPreAllocatedAnon(node: TypeLiteralNode, name: string, sf: SourceModule): void {
+    const index = this.preAllocatedAnonIndex(node);
+    if (index >= 0) {
+      this.preAllocatedAnonNames[index] = name;
+      this.preAllocatedAnonSfs[index] = sf;
+      return;
+    }
+    this.preAllocatedAnonNodes.push(node);
+    this.preAllocatedAnonNames.push(name);
+    this.preAllocatedAnonSfs.push(sf);
   }
 
   private recordDunionMonomorph(t: TopazType): void {
@@ -1091,7 +1142,7 @@ class Emitter {
   // or arrow expression) gets a typedef + struct expansion emitted in the
   // fn-typedef slot. fn-in-fn signatures are rejected at the annotation site
   // so we never have to chase nested monomorphs.
-  private fnMonomorphs = new Map<string, TopazType>();
+  private fnMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
   private recordFnMonomorph(t: TopazType): void {
     if (t.kind !== "fn") return;
     this.fnMonomorphs.set(typeKey(t), t);
@@ -1106,22 +1157,14 @@ class Emitter {
   // Map.values() and Map.keys() share the state struct but have different
   // _next functions; Set.values() and Set.keys() share both (Set yields the
   // element for either, matching JS semantics).
-  private iterTypedefMonomorphs = new Map<string, TopazType>();
-  private iterStateMonomorphs = new Map<string, TopazType>();
-  private iterNextMonomorphs = new Map<
-    string,
-    {
-      containerType: TopazType;
-      source: "map_values" | "map_keys" | "set_values";
-      elemType: TopazType;
-      field: "key" | "value";
-    }
-  >();
+  private iterTypedefMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
+  private iterStateMonomorphs: Map<string, TopazType> = new Map<string, TopazType>();
+  private iterNextMonomorphs: Map<string, IterNextInfo> = new Map<string, IterNextInfo>();
   private recordIterMonomorph(
     elemType: TopazType,
     containerType: TopazType,
-    source: "map_values" | "map_keys" | "set_values",
-    field: "key" | "value",
+    source: string,
+    field: string,
   ): void {
     // Containers themselves need their _new / _set / _add / etc helpers, so
     // make sure the underlying monomorph is registered first.
@@ -1137,35 +1180,51 @@ class Emitter {
   // discriminator collapses into a `dunion`. Returns undefined if the union
   // is not a discriminated class union (caller falls back to general union).
   private tryMakeDiscriminatedUnion(
-    variants: readonly TopazType[],
+    variants: Array<TopazType>,
     anchor: { pos: number },
     aliasName?: string,
   ): TopazType | undefined {
     if (variants.length < 2) return undefined;
-    if (!variants.every((v) => v.kind === "class")) return undefined;
+    for (const variant of variants) {
+      if (variant.kind !== "class") return undefined;
+    }
     const discriminator = "kind";
     const classNames: string[] = [];
     const seenLiterals = new Set<string>();
     for (const v of variants) {
-      const name = (v as Extract<TopazType, { kind: "class" }>).name;
+      const name = classNameOf(v);
+      if (name === undefined) return undefined;
       const cls = this.classes.get(name);
-      if (!cls) return undefined;
+      if (cls === undefined) return undefined;
       const field = cls.fields.get(discriminator);
-      if (!field || field.kind !== "string_literal") return undefined;
-      if (seenLiterals.has(field.value)) {
+      if (field === undefined) return undefined;
+      if (field.kind !== "string_literal") return undefined;
+      const fieldValue = field.value;
+      if (seenLiterals.has(fieldValue)) {
         throw this.typeErr(
           anchor,
-          `discriminated union: classes '${[...seenLiterals].join("', '")}' and '${name}' both use kind=\"${field.value}\"`,
+          `discriminated union: duplicate kind=\"${fieldValue}\" on class '${name}'`,
         );
       }
-      seenLiterals.add(field.value);
+      seenLiterals.add(fieldValue);
       classNames.push(name);
     }
-    classNames.sort();
-    const d: TopazType =
-      aliasName === undefined
-        ? { kind: "dunion", variants: classNames, discriminator }
-        : { kind: "dunion", variants: classNames, discriminator, aliasName };
+    for (let i = 1; i < classNames.length; i++) {
+      const item = classNames[i];
+      let j = i - 1;
+      while (j >= 0) {
+        if (!stringLessThan(item, classNames[j])) break;
+        classNames[j + 1] = classNames[j];
+        j--;
+      }
+      classNames[j + 1] = item;
+    }
+    if (aliasName === undefined) {
+      const d: TopazType = { kind: "dunion", variants: classNames, discriminator };
+      this.recordDunionMonomorph(d);
+      return d;
+    }
+    const d: TopazType = { kind: "dunion", variants: classNames, discriminator, aliasName };
     this.recordDunionMonomorph(d);
     return d;
   }
@@ -1174,13 +1233,16 @@ class Emitter {
   // discriminator field. Validated at field collection (string_literal type).
   private dunionLiteralFor(unionType: TopazType, cls: string): string {
     if (unionType.kind !== "dunion") {
-      throw new Error("dunionLiteralFor: not a dunion");
+      throw new CodegenError(0, false, "dunionLiteralFor: not a dunion");
     }
     const info = this.classes.get(cls);
-    if (!info) throw new Error(`dunionLiteralFor: unknown class '${cls}'`);
+    if (info === undefined) throw new CodegenError(0, false, `dunionLiteralFor: unknown class '${cls}'`);
     const field = info.fields.get(unionType.discriminator);
-    if (!field || field.kind !== "string_literal") {
-      throw new Error(`dunionLiteralFor: class '${cls}' has no string-literal '${unionType.discriminator}'`);
+    if (field === undefined) {
+      throw new CodegenError(0, false, `dunionLiteralFor: class '${cls}' has no string-literal '${unionType.discriminator}'`);
+    }
+    if (field.kind !== "string_literal") {
+      throw new CodegenError(0, false, `dunionLiteralFor: class '${cls}' has no string-literal '${unionType.discriminator}'`);
     }
     return field.value;
   }
@@ -1191,19 +1253,26 @@ class Emitter {
   // some variant, differs in type across variants, or is the discriminator
   // (handled inline as the fat struct's own `kind` slot).
   private dunionCommonFieldType(
-    t: Extract<TopazType, { kind: "dunion" }>,
+    t: TopazType,
     field: string,
   ): TopazType | undefined {
+    if (t.kind !== "dunion") return undefined;
     if (field === t.discriminator) return undefined;
-    let result: TopazType | undefined;
+    let result: TopazType = { kind: "undefined" };
+    let hasResult = false;
     for (const cname of t.variants) {
       const cls = this.classes.get(cname);
-      if (!cls) return undefined;
+      if (cls === undefined) return undefined;
       const ft = cls.fields.get(field);
-      if (!ft) return undefined;
-      if (result === undefined) result = ft;
-      else if (!typeEq(result, ft)) return undefined;
+      if (ft === undefined) return undefined;
+      if (!hasResult) {
+        result = ft;
+        hasResult = true;
+        continue;
+      }
+      if (!typeEq(result, ft)) return undefined;
     }
+    if (!hasResult) return undefined;
     return result;
   }
 
@@ -1215,7 +1284,7 @@ class Emitter {
   // guarantees `.data` wraps one of the variants.
   private emitDunionCommonFieldAccess(
     expr: PropAccessExpr,
-    t: Extract<TopazType, { kind: "dunion" }>,
+    t: DunionTopazType,
   ): string {
     const field = expr.name;
     const id = this.tmpCounter++;
@@ -1223,7 +1292,7 @@ class Emitter {
     const data = `(${this.emitExpression(expr.receiver)}).data`;
     let chain = "";
     for (let i = 0; i < t.variants.length; i++) {
-      const cname = t.variants[i]!;
+      const cname = t.variants[i];
       const read = `((topaz_class_${cname} *)${tmp})->${field}`;
       if (i === t.variants.length - 1) {
         chain += read;
@@ -1234,106 +1303,59 @@ class Emitter {
     return `({ void *${tmp} = ${data}; ${chain}; })`;
   }
 
-  // Phase 1.5-6 prep #14: syntactically collect alias-to-alias references
-  // reachable from `node`. Only references whose name is currently registered
-  // as a type alias are tracked — references to classes / interfaces /
-  // built-ins / type params are ignored (they don't participate in alias
-  // cycles). The walk covers every TypeNode shape the codegen accepts so the
-  // graph is faithful to what typeFromAnnotation would actually traverse.
-  private collectAliasRefs(node: TypeNode, out: Set<string>): void {
-    if (node.kind === "type_union") {
-      for (const t of node.variants) this.collectAliasRefs(t, out);
-      return;
-    }
-    if (node.kind === "type_array") {
-      this.collectAliasRefs(node.elem, out);
-      return;
-    }
-    if (node.kind === "type_ref") {
-      // Primitive keyword types (`number` etc.) also lower to `type_ref`, but
-      // they're never registered as aliases so the `.has` guard skips them.
-      if (this.typeAliases.has(node.name)) out.add(node.name);
-      for (const t of node.typeArgs) this.collectAliasRefs(t, out);
-      return;
-    }
-    if (node.kind === "type_literal") {
-      // Mirror the pre-migration walk: only field-member types feed the alias
-      // graph (method-signature param / return types were not traversed).
-      for (const m of node.members) {
-        if (m.kind === "type_lit_field") this.collectAliasRefs(m.type, out);
-      }
-      return;
-    }
-    if (node.kind === "type_fn") {
-      for (const p of node.params) this.collectAliasRefs(p.type, out);
-      this.collectAliasRefs(node.returnType, out);
-      return;
-    }
-    // Other shapes (string / number literal types, void / unknown) carry no
-    // alias references.
-  }
-
   // Phase 1.5-6 prep #14: Tarjan SCC on the alias dependency graph. Any alias
   // sitting in an SCC of size > 1 — or a singleton SCC that has a self-edge —
   // is marked recursive and gets the pre-allocation treatment below. Strict
   // self-loops via non-TypeLiteralNode bodies (`type A = A`) still hit the
   // existing `resolving` cycle check; pre-allocation only changes behavior
   // when the body (or a nested type position) is a TypeLiteralNode.
+  private aliasTypeRefsTarget(start: string, node: TypeNode, seen: Set<string>): boolean {
+    if (node.kind === "type_union") {
+      for (const t of node.variants) {
+        if (this.aliasTypeRefsTarget(start, t, seen)) return true;
+      }
+      return false;
+    }
+    if (node.kind === "type_array") {
+      return this.aliasTypeRefsTarget(start, node.elem, seen);
+    }
+    if (node.kind === "type_ref") {
+      if (this.typeAliases.has(node.name)) {
+        if (node.name === start) return true;
+        if (!seen.has(node.name)) {
+          seen.add(node.name);
+          const info = this.typeAliases.get(node.name);
+          if (info !== undefined && this.aliasTypeRefsTarget(start, info.body, seen)) return true;
+        }
+      }
+      for (const t of node.typeArgs) {
+        if (this.aliasTypeRefsTarget(start, t, seen)) return true;
+      }
+      return false;
+    }
+    if (node.kind === "type_literal") {
+      for (const m of node.members) {
+        if (m.kind === "type_lit_field" && this.aliasTypeRefsTarget(start, m.type, seen)) return true;
+      }
+      return false;
+    }
+    if (node.kind === "type_fn") {
+      for (const p of node.params) {
+        if (this.aliasTypeRefsTarget(start, p.type, seen)) return true;
+      }
+      return this.aliasTypeRefsTarget(start, node.returnType, seen);
+    }
+    return false;
+  }
+
   private markRecursiveAliases(): void {
     if (this.typeAliases.size === 0) return;
-    const deps = new Map<string, string[]>();
-    for (const [name, info] of this.typeAliases) {
-      const out = new Set<string>();
-      this.collectAliasRefs(info.body, out);
-      deps.set(name, [...out]);
-    }
-
-    // Tarjan's SCC.
-    const index = new Map<string, number>();
-    const lowlink = new Map<string, number>();
-    const onStack = new Set<string>();
-    const stack: string[] = [];
-    let counter = 0;
-    const sccs: string[][] = [];
-
-    const strongconnect = (v: string): void => {
-      index.set(v, counter);
-      lowlink.set(v, counter);
-      counter++;
-      stack.push(v);
-      onStack.add(v);
-      const successors = deps.get(v) ?? [];
-      for (const w of successors) {
-        if (!index.has(w)) {
-          strongconnect(w);
-          lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-        } else if (onStack.has(w)) {
-          lowlink.set(v, Math.min(lowlink.get(v)!, index.get(w)!));
-        }
-      }
-      if (lowlink.get(v) === index.get(v)) {
-        const scc: string[] = [];
-        while (true) {
-          const w = stack.pop()!;
-          onStack.delete(w);
-          scc.push(w);
-          if (w === v) break;
-        }
-        sccs.push(scc);
-      }
-    };
-
     for (const name of this.typeAliases.keys()) {
-      if (!index.has(name)) strongconnect(name);
-    }
-
-    for (const scc of sccs) {
-      const isRecursive = scc.length > 1
-        || (scc.length === 1 && (deps.get(scc[0]!) ?? []).includes(scc[0]!));
-      if (!isRecursive) continue;
-      for (const name of scc) {
-        this.typeAliases.get(name)!.recursive = true;
-      }
+      const info = this.typeAliases.get(name);
+      if (info === undefined) continue;
+      const seen = new Set<string>();
+      seen.add(name);
+      info.recursive = this.aliasTypeRefsTarget(name, info.body, seen);
     }
   }
 
@@ -1344,64 +1366,64 @@ class Emitter {
   // runs. Non-recursive aliases continue to dedupe via the regular
   // recordAnonClass path so `type Pair = { a; b }` and `type Pair2 = { a; b }`
   // still collapse to one C struct.
-  private preAllocateRecursiveAnons(): void {
-    const visit = (node: TypeNode, sf: SourceModule): void => {
-      if (node.kind === "type_union") {
-        for (const t of node.variants) visit(t, sf);
-        return;
+  private preAllocateRecursiveAnonFromType(node: TypeNode, sf: SourceModule): void {
+    if (node.kind === "type_union") {
+      for (const t of node.variants) this.preAllocateRecursiveAnonFromType(t, sf);
+      return;
+    }
+    if (node.kind === "type_array") {
+      this.preAllocateRecursiveAnonFromType(node.elem, sf);
+      return;
+    }
+    if (node.kind === "type_ref") {
+      for (const t of node.typeArgs) this.preAllocateRecursiveAnonFromType(t, sf);
+      return;
+    }
+    if (node.kind === "type_literal") {
+      if (this.getPreAllocatedAnonName(node) === undefined) {
+        const mangled = `anon_${this.anonClassCounter++}`;
+        this.setPreAllocatedAnon(node, mangled, sf);
+        const info: ClassInfo = {
+          name: mangled,
+          fields: new Map(),
+          fieldOrder: [],
+          fieldInits: new Map(),
+          ctor: { params: [], decl: undefined },
+          methods: new Map(),
+          implements: [],
+          optionalFields: new Set(),
+          decl: node,
+          sf,
+        };
+        this.classes.set(mangled, info);
+        this.classMonomorphs.set(mangled, {
+          mangled,
+          origName: mangled,
+          typeArgs: [],
+          subs: new Map(),
+        });
+        this.classMonomorphWorklist.push(mangled);
       }
-      if (node.kind === "type_array") {
-        visit(node.elem, sf);
-        return;
+      // Mirror the pre-migration walk: only field-member types are visited.
+      for (const m of node.members) {
+        if (m.kind === "type_lit_field") this.preAllocateRecursiveAnonFromType(m.type, sf);
       }
-      if (node.kind === "type_ref") {
-        for (const t of node.typeArgs) visit(t, sf);
-        return;
-      }
-      if (node.kind === "type_literal") {
-        if (!this.preAllocatedAnons.has(node)) {
-          const mangled = `anon_${this.anonClassCounter++}`;
-          this.preAllocatedAnons.set(node, mangled);
-          this.preAllocatedAnonSf.set(node, sf);
-          const info: ClassInfo = {
-            name: mangled,
-            fields: new Map(),
-            fieldOrder: [],
-            fieldInits: new Map(),
-            ctor: { params: [], decl: undefined },
-            methods: new Map(),
-            implements: [],
-            optionalFields: new Set(),
-            decl: node,
-            sf,
-          };
-          this.classes.set(mangled, info);
-          this.classMonomorphs.set(mangled, {
-            mangled,
-            origName: mangled,
-            typeArgs: [],
-            subs: new Map(),
-          });
-          this.classMonomorphWorklist.push(mangled);
-        }
-        // Mirror the pre-migration walk: only field-member types are visited.
-        for (const m of node.members) {
-          if (m.kind === "type_lit_field") visit(m.type, sf);
-        }
-        return;
-      }
-      if (node.kind === "type_fn") {
-        for (const p of node.params) visit(p.type, sf);
-        visit(node.returnType, sf);
-        return;
-      }
-    };
+      return;
+    }
+    if (node.kind === "type_fn") {
+      for (const p of node.params) this.preAllocateRecursiveAnonFromType(p.type, sf);
+      this.preAllocateRecursiveAnonFromType(node.returnType, sf);
+      return;
+    }
+  }
 
+  private preAllocateRecursiveAnons(): void {
     for (const info of this.typeAliases.values()) {
       if (!info.recursive) continue;
-      visit(info.body, info.sf);
-      if (info.body.kind === "type_literal") {
-        const mangled = this.preAllocatedAnons.get(info.body)!;
+      const body = info.body;
+      this.preAllocateRecursiveAnonFromType(body, info.sf);
+      if (body.kind === "type_literal") {
+        const mangled = this.getPreAllocatedAnonName(body)!;
         info.resolved = classOf(mangled);
       }
     }
@@ -1421,12 +1443,15 @@ class Emitter {
     // into typeFromAnnotation — direct AST inspection only. Non-field members
     // and non-string-literal field types are skipped here; sub-pass B performs
     // the full validation.
-    for (const [literalNode, anonName] of this.preAllocatedAnons) {
+    for (let i = 0; i < this.preAllocatedAnonNodes.length; i++) {
+      const literalNode = this.preAllocatedAnonNodes[i];
+      const anonName = this.preAllocatedAnonNames[i];
       const cls = this.classes.get(anonName)!;
       for (const m of literalNode.members) {
         if (m.kind !== "type_lit_field") continue;
-        if (m.type.kind === "type_str_lit") {
-          const v = m.type.value;
+        const memberType = m.type;
+        if (memberType.kind === "type_str_lit") {
+          const v = memberType.value;
           let ascii = true;
           for (let i = 0; i < v.length; i++) {
             if (v.charCodeAt(i) > 0x7e) { ascii = false; break; }
@@ -1441,9 +1466,11 @@ class Emitter {
     // TypeLiteralNode branch of typeFromAnnotation. `currentTypeModule` is set per
     // literal node so the validation / typeFromAnnotation diagnostics position
     // against the module the recursive alias was declared in.
-    for (const [literalNode, anonName] of this.preAllocatedAnons) {
+    for (let i = 0; i < this.preAllocatedAnonNodes.length; i++) {
+      const literalNode = this.preAllocatedAnonNodes[i];
+      const anonName = this.preAllocatedAnonNames[i];
       const cls = this.classes.get(anonName)!;
-      const sf = this.preAllocatedAnonSf.get(literalNode)!;
+      const sf = this.preAllocatedAnonSfs[i];
       const savedSf = this.currentTypeModule;
       this.currentTypeModule = sf;
       try {
@@ -1462,7 +1489,7 @@ class Emitter {
         }
         const annot = this.typeFromAnnotation(m.type, m, sf);
         this.assertNotVoid(annot, m, "object literal type property");
-        const fty = m.isOptional ? makeUnion([annot, T_UNDEFINED]) : annot;
+        const fty = m.isOptional ? makeUnion([annot, tUndefined()]) : annot;
         if (m.isOptional) optionalFields.add(fname);
         fields.set(fname, fty);
       }
@@ -1493,7 +1520,7 @@ class Emitter {
   // (file-static lowering) — anything else is rejected, exactly as before.
   // Each entry is paired with the declaring `sf` so later passes can set the
   // ambient position oracle (Topaz nodes carry `pos`/`end` but not their file).
-  private extractDecls(sourceFiles: readonly SourceModule[]): {
+  private extractDecls(sourceFiles: Array<SourceModule>): {
     functions: Array<{ decl: FunctionDecl; sf: SourceModule }>;
     classes: Array<{ decl: ClassDecl; sf: SourceModule }>;
     interfaces: Array<{ decl: InterfaceDecl; sf: SourceModule }>;
@@ -1505,7 +1532,7 @@ class Emitter {
     const interfaces: Array<{ decl: InterfaceDecl; sf: SourceModule }> = [];
     const aliases: Array<{ decl: TypeAliasDecl; sf: SourceModule }> = [];
     const topLevel: Array<{ stmt: Stmt; sf: SourceModule }> = [];
-    const rootSf = sourceFiles[sourceFiles.length - 1]!;
+    const rootSf = sourceFiles[sourceFiles.length - 1];
     for (const sf of sourceFiles) {
       const isRoot = sf === rootSf;
       const module: SourceModule = sf;
@@ -1537,45 +1564,49 @@ class Emitter {
         }
         // Phase 1.5-6 prep #13: a non-root module may still carry a hoistable
         // `const NAME: T = LIT;`; anything else executable is rejected.
-        this.withSf(sf, () => {
+        this.withSfVoid(sf, () => {
           if (this.canHoistModuleConst(stmt, sf)) {
             topLevel.push({ stmt, sf });
           } else {
-            throw new CodegenError(
-              stmt,
-              "non-root module may only contain import / class / interface / function / type alias declarations or hoistable scalar-literal `const` (Phase 1.5-2)",
-            );
+            throw new CodegenError((stmt).pos, true, "non-root module may only contain import / class / interface / function / type alias declarations or hoistable scalar-literal `const` (Phase 1.5-2)");
           }
+          return 0;
         });
       }
     }
     return { functions, classes, interfaces, aliases, topLevel };
   }
 
-  emit(sourceFiles: readonly SourceModule[]): string {
+  emit(sourceFiles: Array<SourceModule>): string {
     if (sourceFiles.length === 0) {
-      throw new Error("codegen: at least one source file is required");
+      throw new CodegenError(0, false, "codegen: at least one source file is required");
     }
     // Phase 1.5-6e-4: codegen consumes Topaz `SourceModule[]` directly (the
     // `convertFromTsc` bridge now lives in cli.ts). `extractDecls` flattens
     // every module's items into the per-kind declaration buckets (paired with
     // the declaring module for position diagnostics) plus the root module's
     // top-level statements.
-    const { functions, classes, interfaces, aliases, topLevel } =
-      this.extractDecls(sourceFiles);
+    const decls = this.extractDecls(sourceFiles);
+    const functions = decls.functions;
+    const classes = decls.classes;
+    const interfaces = decls.interfaces;
+    const aliases = decls.aliases;
+    const topLevel = decls.topLevel;
 
     // Pass 1a: register class names so field/method types can refer to each
     // other regardless of source order. Generic classes (`class Box<T>`) are
     // held aside in `genericClasses`; their substituted ClassInfo is built
     // lazily under the mangled name on first use.
-    for (const { decl: cls, sf } of classes) {
-      this.withSf(sf, () => {
+    for (const classEntry of classes) {
+      const cls = classEntry.decl;
+      const sf = classEntry.sf;
+      this.withSfVoid(sf, () => {
       const name = cls.name;
       if (name === "Array" || name === "Map" || name === "Set" || name === "Iterator") {
-        throw new CodegenError(cls, `cannot redefine built-in '${name}'`);
+        throw new CodegenError((cls).pos, true, `cannot redefine built-in '${name}'`);
       }
       if (this.classes.has(name) || this.genericClasses.has(name)) {
-        throw new CodegenError(cls, `redeclaration of class '${name}'`);
+        throw new CodegenError((cls).pos, true, `redeclaration of class '${name}'`);
       }
       if (cls.typeParams.length > 0) {
         // Validate the type-param declaration eagerly so errors fire even
@@ -1585,18 +1616,15 @@ class Emitter {
         const typeParams: string[] = [];
         for (const tp of cls.typeParams) {
           if (typeParams.includes(tp.name)) {
-            throw new CodegenError(tp, `duplicate type parameter '${tp.name}'`);
+            throw new CodegenError((tp).pos, true, `duplicate type parameter '${tp.name}'`);
           }
           typeParams.push(tp.name);
         }
         if (cls.implementsList.length > 0) {
-          throw new CodegenError(
-            cls,
-            "generic classes cannot implement interfaces (Phase 1.4c-3)",
-          );
+          throw new CodegenError((cls).pos, true, "generic classes cannot implement interfaces (Phase 1.4c-3)");
         }
         this.genericClasses.set(name, { name, typeParams, decl: cls, sf });
-        return;
+        return 0;
       }
       this.classes.set(name, {
         name,
@@ -1610,21 +1638,24 @@ class Emitter {
         decl: cls,
         sf,
       });
+      return 0;
       });
     }
 
     // Pass 1b: register interface names.
-    for (const { decl: iface, sf } of interfaces) {
-      this.withSf(sf, () => {
+    for (const interfaceEntry of interfaces) {
+      const iface = interfaceEntry.decl;
+      const sf = interfaceEntry.sf;
+      this.withSfVoid(sf, () => {
       const name = iface.name;
       if (name === "Array" || name === "Map" || name === "Set" || name === "Iterator") {
-        throw new CodegenError(iface, `cannot redefine built-in '${name}'`);
+        throw new CodegenError((iface).pos, true, `cannot redefine built-in '${name}'`);
       }
       if (this.classes.has(name) || this.genericClasses.has(name)) {
-        throw new CodegenError(iface, `interface '${name}' collides with a class of the same name`);
+        throw new CodegenError((iface).pos, true, `interface '${name}' collides with a class of the same name`);
       }
       if (this.interfaces.has(name)) {
-        throw new CodegenError(iface, `redeclaration of interface '${name}'`);
+        throw new CodegenError((iface).pos, true, `redeclaration of interface '${name}'`);
       }
       this.interfaces.set(name, {
         name,
@@ -1633,6 +1664,7 @@ class Emitter {
         methods: new Map(),
         methodOrder: [],
       });
+      return 0;
       });
     }
 
@@ -1642,26 +1674,25 @@ class Emitter {
     // are checked eagerly against built-ins, classes, generic classes, and
     // interfaces — the alias lookup in typeFromAnnotation otherwise sits
     // alongside those tables at the same scoping priority.
-    for (const { decl: alias, sf } of aliases) {
-      this.withSf(sf, () => {
+    for (const aliasEntry of aliases) {
+      const alias = aliasEntry.decl;
+      const sf = aliasEntry.sf;
+      this.withSfVoid(sf, () => {
       const name = alias.name;
       if (name === "Array" || name === "Map" || name === "Set" || name === "Iterator") {
-        throw new CodegenError(alias, `cannot redefine built-in '${name}'`);
+        throw new CodegenError((alias).pos, true, `cannot redefine built-in '${name}'`);
       }
       if (this.classes.has(name) || this.genericClasses.has(name)) {
-        throw new CodegenError(alias, `type alias '${name}' collides with a class of the same name`);
+        throw new CodegenError((alias).pos, true, `type alias '${name}' collides with a class of the same name`);
       }
       if (this.interfaces.has(name)) {
-        throw new CodegenError(alias, `type alias '${name}' collides with an interface of the same name`);
+        throw new CodegenError((alias).pos, true, `type alias '${name}' collides with an interface of the same name`);
       }
       if (this.typeAliases.has(name)) {
-        throw new CodegenError(alias, `redeclaration of type alias '${name}'`);
+        throw new CodegenError((alias).pos, true, `redeclaration of type alias '${name}'`);
       }
       if (alias.typeParams.length > 0) {
-        throw new CodegenError(
-          alias,
-          `generic type alias '${name}' is unsupported (Phase 1.5-6 prep)`,
-        );
+        throw new CodegenError((alias).pos, true, `generic type alias '${name}' is unsupported (Phase 1.5-6 prep)`);
       }
       // Phase 1.5-6e-3: the type machine (markRecursiveAliases /
       // preAllocateRecursiveAnons / typeFromAnnotation's alias resolution) reads
@@ -1673,6 +1704,7 @@ class Emitter {
         resolving: false,
         recursive: false,
       });
+      return 0;
       });
     }
 
@@ -1688,23 +1720,29 @@ class Emitter {
 
     // Pass 2a: parse interface members (so classes can reference interfaces in
     // field/method types).
-    for (const { decl: iface, sf } of interfaces) {
+    for (const interfaceEntry of interfaces) {
+      const iface = interfaceEntry.decl;
+      const sf = interfaceEntry.sf;
       this.collectInterfaceMembers(iface, sf);
     }
 
     // Pass 2b: parse class members + verify implements. Generic classes are
     // deferred — their substituted ClassInfo is built on demand when a use
     // site instantiates them via instantiateGenericClass.
-    for (const { decl: cls, sf } of classes) {
+    for (const classEntry of classes) {
+      const cls = classEntry.decl;
+      const sf = classEntry.sf;
       if (cls.typeParams.length > 0) continue;
       this.collectClassMembers(cls, sf);
     }
 
-    for (const { decl: fn, sf } of functions) {
-      this.withSf(sf, () => {
+    for (const functionEntry of functions) {
+      const fn = functionEntry.decl;
+      const sf = functionEntry.sf;
+      this.withSfVoid(sf, () => {
       const fname = fn.name;
       if (this.functionSigs.has(fname) || this.genericFunctions.has(fname)) {
-        throw new CodegenError(fn, `redeclaration of function '${fname}'`);
+        throw new CodegenError((fn).pos, true, `redeclaration of function '${fname}'`);
       }
       if (fn.typeParams.length > 0) {
         // Generic function: defer signature resolution until call sites
@@ -1713,16 +1751,17 @@ class Emitter {
         const typeParams: string[] = [];
         for (const tp of fn.typeParams) {
           if (typeParams.includes(tp.name)) {
-            throw new CodegenError(tp, `duplicate type parameter '${tp.name}'`);
+            throw new CodegenError((tp).pos, true, `duplicate type parameter '${tp.name}'`);
           }
           typeParams.push(tp.name);
         }
         this.genericFunctions.set(fname, { name: fname, typeParams, decl: fn, sf });
-        return;
+        return 0;
       }
       const ret = this.typeFromAnnotation(fn.returnType, fn, sf);
       const params = this.collectParams(fn.params, sf);
       this.functionSigs.set(fname, { params, returnType: ret });
+      return 0;
       });
     }
 
@@ -1751,7 +1790,8 @@ class Emitter {
     const classMonoTypedefSlot = out.length;
     out.push("");
     if (interfaces.length > 0) {
-      for (const { decl: iface } of interfaces) {
+      for (const interfaceEntry of interfaces) {
+        const iface = interfaceEntry.decl;
         const n = iface.name;
         out.push(`struct topaz_iface_${n}_vt;`);
         out.push(
@@ -1792,7 +1832,8 @@ class Emitter {
     const classMonoStructSlot = out.length;
     out.push("");
     if (interfaces.length > 0) {
-      for (const { decl: iface } of interfaces) {
+      for (const interfaceEntry of interfaces) {
+        const iface = interfaceEntry.decl;
         out.push(this.emitInterfaceVtableStruct(this.interfaces.get(iface.name)!));
       }
       out.push("");
@@ -1838,7 +1879,9 @@ class Emitter {
     const arrowFwdSlot = out.length;
     out.push("");
 
-    for (const { decl: fn, sf } of functions) {
+    for (const functionEntry of functions) {
+      const fn = functionEntry.decl;
+      const sf = functionEntry.sf;
       if (fn.typeParams.length > 0) continue;
       out.push(`${this.formatSignature(fn, sf)};`);
     }
@@ -1877,7 +1920,9 @@ class Emitter {
     const hoistedTopLevel: Set<Stmt> = new Set();
     {
       const hoistLines: string[] = [];
-      for (const { stmt, sf } of topLevel) {
+      for (const topLevelEntry of topLevel) {
+        const stmt = topLevelEntry.stmt;
+        const sf = topLevelEntry.sf;
         const line = this.tryHoistModuleConst(stmt, sf);
         if (line !== undefined) {
           hoistedTopLevel.add(stmt);
@@ -1905,7 +1950,9 @@ class Emitter {
       }
     }
 
-    for (const { decl: fn, sf } of functions) {
+    for (const functionEntry of functions) {
+      const fn = functionEntry.decl;
+      const sf = functionEntry.sf;
       if (fn.typeParams.length > 0) continue;
       out.push(this.emitFunctionDefinition(fn, sf));
       out.push("");
@@ -1948,7 +1995,9 @@ class Emitter {
     out.push("int main(int __topaz_argc, char **__topaz_argv) {");
     out.push("  topaz_runtime_init_argv(__topaz_argc, __topaz_argv);");
     this.scope.push();
-    for (const { stmt, sf } of topLevel) {
+    for (const topLevelEntry of topLevel) {
+      const stmt = topLevelEntry.stmt;
+      const sf = topLevelEntry.sf;
       // Phase 1.5-6 prep #9: hoisted module consts are already emitted at
       // file scope and registered in scope.stack[0]; emitting them again as
       // local decls would shadow the hoisted bindings inside main() body and
@@ -2196,7 +2245,7 @@ class Emitter {
     } else if (elem.kind === "boolean") {
       toStringStmt = `topaz_string __e = topaz_boolean_to_string(src->data[i]);`;
     } else {
-      throw new Error(`emitArrayJoinHelper: unsupported elem ${typeIdent(elem)}`);
+      throw new CodegenError(0, false, `emitArrayJoinHelper: unsupported elem ${typeIdent(elem)}`);
     }
     return [
       `static inline topaz_string topaz_array_${tag}_join(topaz_array_${tag} *src, topaz_string sep) {`,
@@ -2258,12 +2307,7 @@ class Emitter {
   // probe over `src->cap`, skipping non-OCCUPIED slots (same walk as the
   // hash-form for-of lowering in 1.5-3.5g-mapset); on exhaustion sets *done
   // and returns the elem's zero value (caller ignores the value when done).
-  private emitIterNextFunction(entry: {
-    containerType: TopazType;
-    source: "map_values" | "map_keys" | "set_values";
-    elemType: TopazType;
-    field: "key" | "value";
-  }): string {
+  private emitIterNextFunction(entry: IterNextInfo): string {
     const containerTag = iterContainerTag(entry.containerType);
     const cty = cTypeName(entry.elemType);
     const suffix = entry.source.endsWith("_values") ? "values" : "keys";
@@ -2292,9 +2336,9 @@ class Emitter {
   private emitIterConstruction(
     recvExpr: Expr,
     containerType: TopazType,
-    source: "map_values" | "map_keys" | "set_values",
+    source: string,
     elemType: TopazType,
-    field: "key" | "value",
+    field: string,
   ): string {
     this.recordIterMonomorph(elemType, containerType, source, field);
     const containerTag = iterContainerTag(containerType);
@@ -2325,7 +2369,7 @@ class Emitter {
       // `instanceof` against `.data`.
       cElem = typeIdent(elem);
     } else {
-      throw new Error(`unexpected array element type ${typeIdent(elem)} for monomorph emission`);
+      throw new CodegenError(0, false, `unexpected array element type ${typeIdent(elem)} for monomorph emission`);
     }
     return `TOPAZ_ARRAY_DEFINE(${tag}, ${cElem})`;
   }
@@ -2337,7 +2381,7 @@ class Emitter {
     const tag = arrayShortName(t);
     const elem = arrayElem(t)!;
     if (elem.kind !== "fn") {
-      throw new Error(`emitArrayFnMonomorphMacro: not an fn-elem array, got ${typeIdent(elem)}`);
+      throw new CodegenError(0, false, `emitArrayFnMonomorphMacro: not an fn-elem array, got ${typeIdent(elem)}`);
     }
     return `TOPAZ_ARRAY_DEFINE(${tag}, ${typeIdent(elem)})`;
   }
@@ -2371,7 +2415,7 @@ class Emitter {
       // `.kind` (empty topaz_string) and `.data` (NULL).
       optAbsent = `((${typeIdent(v)}){0})`;
     } else {
-      throw new Error(`emitMapMonomorphMacro: scalar V should be pre-expanded in runtime.h, got ${typeIdent(v)}`);
+      throw new CodegenError(0, false, `emitMapMonomorphMacro: scalar V should be pre-expanded in runtime.h, got ${typeIdent(v)}`);
     }
     return `TOPAZ_MAP_DEFINE(${tag}, ${typeIdent(k)}, ${cVal}, ${cVal}, topaz_opt_passthrough, ${optAbsent}, ${hashFn}, ${eqFn})`;
   }
@@ -2397,7 +2441,7 @@ class Emitter {
       hashFn = `topaz_hash_${tag2}`;
       eqFn = `topaz_key_eq_${tag2}`;
     } else {
-      throw new Error(`unexpected set element type ${typeIdent(elem)} for monomorph emission`);
+      throw new CodegenError(0, false, `unexpected set element type ${typeIdent(elem)} for monomorph emission`);
     }
     return `TOPAZ_SET_DEFINE(${tag}, ${cElem}, ${hashFn}, ${eqFn})`;
   }
@@ -2408,7 +2452,7 @@ class Emitter {
   // pointer; case-narrowing casts it back via `(topaz_class_<C> *)d.data`.
   private emitDunionTypedef(t: TopazType): string {
     if (t.kind !== "dunion") {
-      throw new Error(`emitDunionTypedef: not a dunion (${typeIdent(t)})`);
+      throw new CodegenError(0, false, `emitDunionTypedef: not a dunion (${typeIdent(t)})`);
     }
     const name = typeIdent(t);
     return `typedef struct { topaz_string ${t.discriminator}; void *data; } ${name};`;
@@ -2450,7 +2494,7 @@ class Emitter {
         `static inline topaz_boolean topaz_key_eq_${tag}(${cty} a, ${cty} b) { return a.data == b.data; }`,
       ];
     }
-    throw new Error(`unexpected set element type ${typeIdent(elem)} for helper emission`);
+    throw new CodegenError(0, false, `unexpected set element type ${typeIdent(elem)} for helper emission`);
   }
 
   private cElemTypeForContainer(elem: TopazType): string {
@@ -2461,7 +2505,7 @@ class Emitter {
     // value directly. The typedef is already emitted (emitDunionTypedef) ahead
     // of the container macros (see emit() containerMonomorphSlot order).
     if (elem.kind === "dunion") return typeIdent(elem);
-    throw new Error(`unexpected container element type ${typeIdent(elem)}`);
+    throw new CodegenError(0, false, `unexpected container element type ${typeIdent(elem)}`);
   }
 
   // Phase 1.5-6e-3: consumes the Topaz `InterfaceDecl`. The syntactic rejects
@@ -2472,25 +2516,25 @@ class Emitter {
   // method params / returns). `readonly` on interface fields is accepted as a
   // no-op (carried as `isReadonly` on the member, unused here).
   private collectInterfaceMembers(iface: InterfaceDecl, sf: SourceModule): void {
-    this.withSf(sf, () => {
+    this.withSfVoid(sf, () => {
       const info = this.interfaces.get(iface.name)!;
       for (const m of iface.members) {
         if (m.kind === "interface_field") {
           const fname = m.name;
           if (info.fields.has(fname) || info.methods.has(fname)) {
-            throw new CodegenError(m, `duplicate member '${fname}' in interface '${info.name}'`);
+            throw new CodegenError((m).pos, true, `duplicate member '${fname}' in interface '${info.name}'`);
           }
           const t = this.typeFromAnnotation(m.type, m, sf);
           this.assertNotVoid(t, m, "interface field type");
           if (t.kind === "fn") {
-            throw new CodegenError(m, "fn-typed interface fields are unsupported (Phase 1.5-3.5e)");
+            throw new CodegenError((m).pos, true, "fn-typed interface fields are unsupported (Phase 1.5-3.5e)");
           }
           info.fields.set(fname, t);
           info.fieldOrder.push(fname);
         } else {
           const mname = m.name;
           if (info.fields.has(mname) || info.methods.has(mname)) {
-            throw new CodegenError(m, `duplicate member '${mname}' in interface '${info.name}'`);
+            throw new CodegenError((m).pos, true, `duplicate member '${mname}' in interface '${info.name}'`);
           }
           const params = this.collectParams(m.params, sf);
           const returnType = this.typeFromAnnotation(m.returnType, m, sf);
@@ -2499,16 +2543,17 @@ class Emitter {
           // reference an undeclared typedef. Reject at collection time.
           for (const p of params) {
             if (p.type.kind === "fn") {
-              throw new CodegenError(m, "fn-typed parameters on interface methods are unsupported (Phase 1.5-3.5e)");
+              throw new CodegenError((m).pos, true, "fn-typed parameters on interface methods are unsupported (Phase 1.5-3.5e)");
             }
           }
           if (returnType.kind === "fn") {
-            throw new CodegenError(m, "fn-typed return on interface methods is unsupported (Phase 1.5-3.5e)");
+            throw new CodegenError((m).pos, true, "fn-typed return on interface methods is unsupported (Phase 1.5-3.5e)");
           }
           info.methods.set(mname, { params, returnType });
           info.methodOrder.push(mname);
         }
       }
+      return 0;
     });
   }
 
@@ -2518,17 +2563,17 @@ class Emitter {
   // is the declaring module (set ambient for member type resolution); the
   // generic-monomorph path passes the generic class's `sf` via `infoOverride`.
   private collectClassMembers(cls: ClassDecl, sf: SourceModule, infoOverride?: ClassInfo): void {
-    this.withSf(sf, () => {
+    this.withSfVoid(sf, () => {
     // infoOverride is set when collecting members for a generic class
     // monomorph (the ClassInfo lives under the mangled name, not cls.name);
     // otherwise we look up by the source name.
     const info = infoOverride ?? this.classes.get(cls.name)!;
     for (const ifaceName of cls.implementsList) {
       if (!this.interfaces.has(ifaceName)) {
-        throw new CodegenError(cls, `unknown interface '${ifaceName}'`);
+        throw new CodegenError((cls).pos, true, `unknown interface '${ifaceName}'`);
       }
       if (info.implements.includes(ifaceName)) {
-        throw new CodegenError(cls, `class '${info.name}' lists interface '${ifaceName}' more than once`);
+        throw new CodegenError((cls).pos, true, `class '${info.name}' lists interface '${ifaceName}' more than once`);
       }
       info.implements.push(ifaceName);
     }
@@ -2543,7 +2588,7 @@ class Emitter {
           continue;
         }
         const cap = mod.charAt(0).toUpperCase() + mod.slice(1);
-        throw new CodegenError(m, `class member modifier '${cap}Keyword' is unsupported`);
+        throw new CodegenError((m).pos, true, `class member modifier '${cap}Keyword' is unsupported`);
       }
       if (m.kind === "class_field") {
         this.collectField(info, m, sf);
@@ -2564,10 +2609,7 @@ class Emitter {
         info.ctor = { params: [], decl: undefined };
       } else {
         const missing = info.fieldOrder.filter((f) => !info.fieldInits.has(f));
-        throw new CodegenError(
-          cls,
-          `class '${info.name}' has fields but no constructor; add an explicit constructor or a field initializer for: ${missing.join(", ")}`,
-        );
+        throw new CodegenError((cls).pos, true, `class '${info.name}' has fields but no constructor; add an explicit constructor or a field initializer for: ${missing.join(", ")}`);
       }
     }
     // Phase 1.5-3a: --strictPropertyInitialization 相当。constructor body の
@@ -2582,6 +2624,7 @@ class Emitter {
     for (const ifaceName of info.implements) {
       this.verifyImplements(info, this.interfaces.get(ifaceName)!, cls);
     }
+    return 0;
     });
   }
 
@@ -2605,7 +2648,7 @@ class Emitter {
         // SourceFile is set by the enclosing collectClassMembers' withSf.
         throw this.typeErr(
           info.ctor.decl ?? info.decl,
-          `field '${info.name}.${fname}' is not definitely assigned in the constructor (assign it directly under the constructor body, or add a field initializer 'x: T = init;' — control-flow inside if/for/while/try is not analyzed yet)`,
+          `field '${info.name}.${fname}' is not definitely assigned in the constructor (assign it directly under the constructor body, or add a field initializer 'x: T = init;' - control-flow inside if/for/while/try is not analyzed yet)`,
         );
       }
     }
@@ -2633,45 +2676,27 @@ class Emitter {
       const want = iface.fields.get(fname)!;
       const got = cls.fields.get(fname);
       if (!got) {
-        throw new CodegenError(
-          anchor,
-          `class '${cls.name}' is missing field '${fname}' required by interface '${iface.name}'`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cls.name}' is missing field '${fname}' required by interface '${iface.name}'`);
       }
       if (!typeEq(got, want)) {
-        throw new CodegenError(
-          anchor,
-          `class '${cls.name}.${fname}' has type ${typeIdent(got)}, but interface '${iface.name}' requires ${typeIdent(want)}`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cls.name}.${fname}' has type ${typeIdent(got)}, but interface '${iface.name}' requires ${typeIdent(want)}`);
       }
     }
     for (const mname of iface.methodOrder) {
       const want = iface.methods.get(mname)!;
       const got = cls.methods.get(mname);
       if (!got) {
-        throw new CodegenError(
-          anchor,
-          `class '${cls.name}' is missing method '${mname}' required by interface '${iface.name}'`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cls.name}' is missing method '${mname}' required by interface '${iface.name}'`);
       }
       if (!typeEq(got.returnType, want.returnType)) {
-        throw new CodegenError(
-          anchor,
-          `class '${cls.name}.${mname}' returns ${typeIdent(got.returnType)}, but interface '${iface.name}' requires ${typeIdent(want.returnType)}`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cls.name}.${mname}' returns ${typeIdent(got.returnType)}, but interface '${iface.name}' requires ${typeIdent(want.returnType)}`);
       }
       if (got.params.length !== want.params.length) {
-        throw new CodegenError(
-          anchor,
-          `class '${cls.name}.${mname}' has ${got.params.length} parameter(s), but interface '${iface.name}' requires ${want.params.length}`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cls.name}.${mname}' has ${got.params.length} parameter(s), but interface '${iface.name}' requires ${want.params.length}`);
       }
       for (let i = 0; i < want.params.length; i++) {
-        if (!typeEq(got.params[i]!.type, want.params[i]!.type)) {
-          throw new CodegenError(
-            anchor,
-            `class '${cls.name}.${mname}' parameter ${i + 1} has type ${typeIdent(got.params[i]!.type)}, but interface '${iface.name}' requires ${typeIdent(want.params[i]!.type)}`,
-          );
+        if (!typeEq(got.params[i].type, want.params[i].type)) {
+          throw new CodegenError((anchor).pos, true, `class '${cls.name}.${mname}' parameter ${i + 1} has type ${typeIdent(got.params[i].type)}, but interface '${iface.name}' requires ${typeIdent(want.params[i].type)}`);
         }
       }
     }
@@ -2689,10 +2714,10 @@ class Emitter {
   private collectField(info: ClassInfo, m: ClassFieldMember, sf: SourceModule): void {
     const fname = m.name;
     if (info.fields.has(fname)) {
-      throw new CodegenError(m, `redeclaration of field '${fname}'`);
+      throw new CodegenError((m).pos, true, `redeclaration of field '${fname}'`);
     }
     if (info.methods.has(fname)) {
-      throw new CodegenError(m, `field '${fname}' conflicts with a method of the same name`);
+      throw new CodegenError((m).pos, true, `field '${fname}' conflicts with a method of the same name`);
     }
     // Phase 1.5-6 prep: field initializer (`x: T = init;`) を保存。型は注釈
     // 必須(初期化子からの推論は意図的に行わない、`let` / `const` と違って class
@@ -2702,7 +2727,7 @@ class Emitter {
     const t = this.typeFromAnnotation(m.type, m, sf);
     this.assertNotVoid(t, m, "class field type");
     if (t.kind === "fn") {
-      throw new CodegenError(m, "fn-typed class fields are unsupported (Phase 1.5-3.5e); store the closure in a local instead");
+      throw new CodegenError((m).pos, true, "fn-typed class fields are unsupported (Phase 1.5-3.5e); store the closure in a local instead");
     }
     info.fields.set(fname, t);
     info.fieldOrder.push(fname);
@@ -2715,7 +2740,7 @@ class Emitter {
   // `isCtor`). Generic-ctor / missing-body rejection live in convert.
   private collectConstructor(info: ClassInfo, m: ClassMethodMember, sf: SourceModule): void {
     if (info.ctor) {
-      throw new CodegenError(m, `class '${info.name}' has multiple constructors`);
+      throw new CodegenError((m).pos, true, `class '${info.name}' has multiple constructors`);
     }
     const params = this.collectParams(m.params, sf);
     info.ctor = { params, decl: m };
@@ -2726,10 +2751,10 @@ class Emitter {
   private collectMethod(info: ClassInfo, m: ClassMethodMember, sf: SourceModule): void {
     const mname = m.name;
     if (info.methods.has(mname)) {
-      throw new CodegenError(m, `redeclaration of method '${mname}'`);
+      throw new CodegenError((m).pos, true, `redeclaration of method '${mname}'`);
     }
     if (info.fields.has(mname)) {
-      throw new CodegenError(m, `method '${mname}' conflicts with a field of the same name`);
+      throw new CodegenError((m).pos, true, `method '${mname}' conflicts with a field of the same name`);
     }
     const params = this.collectParams(m.params, sf);
     const returnType = this.typeFromAnnotation(m.returnType, m, sf);
@@ -2740,7 +2765,7 @@ class Emitter {
   // default / rest, parameter-property modifiers, and the optional-trailing rule
   // are all enforced in convert; `?` arrives as `isOptional` and `type` is always
   // present. `sf` positions the param's type-annotation diagnostics.
-  private collectParams(params: readonly FunctionParam[], sf: SourceModule): ParamInfo[] {
+  private collectParams(params: Array<FunctionParam>, sf: SourceModule): ParamInfo[] {
     const out: ParamInfo[] = [];
     for (const p of params) {
       const annot = this.typeFromAnnotation(p.type, p, sf);
@@ -2749,7 +2774,7 @@ class Emitter {
       // `param: T | undefined`. Lift the declared type into the union here so
       // the rest of codegen (narrowing, undefined wrap helpers, vtable
       // signatures) sees a uniform representation regardless of source.
-      const t = p.isOptional ? makeUnion([annot, T_UNDEFINED]) : annot;
+      const t = p.isOptional ? makeUnion([annot, tUndefined()]) : annot;
       out.push({ name: p.name, type: t, isOptional: p.isOptional });
     }
     return out;
@@ -2777,7 +2802,7 @@ class Emitter {
     if (info.ctor) {
       lines.push(this.constructorSignature(info));
     }
-    for (const [, method] of info.methods) {
+    for (const method of info.methods.values()) {
       lines.push(this.methodSignature(info, method));
     }
     return lines;
@@ -2786,7 +2811,7 @@ class Emitter {
   private emitClassMemberDefinitions(info: ClassInfo): string[] {
     const out: string[] = [];
     if (info.ctor) out.push(this.emitConstructorDefinition(info));
-    for (const [, method] of info.methods) {
+    for (const method of info.methods.values()) {
       out.push(this.emitMethodDefinition(info, method));
     }
     return out;
@@ -2801,7 +2826,7 @@ class Emitter {
 
   private methodSignature(info: ClassInfo, method: MethodInfo): string {
     const name = method.decl.name;
-    const ownerArg = `topaz_class_${info.name} *${TOPAZ_THIS}`;
+    const ownerArg = `topaz_class_${info.name} *${topazThis()}`;
     const tail = method.params.map((p) => `${cTypeName(p.type)} ${p.name}`).join(", ");
     const params = tail ? `${ownerArg}, ${tail}` : ownerArg;
     return `static ${cReturnTypeName(method.returnType)} topaz_class_${info.name}_method_${name}(${params})`;
@@ -2816,10 +2841,8 @@ class Emitter {
     // field inits and no user body, so the SCC is never entered for them; their
     // `info.sf` is a best-effort anchor (or undefined).
     const declSf = info.sf;
-    const savedG = g_currentModule;
     const savedT = this.currentTypeModule;
     if (declSf) {
-      g_currentModule = declSf;
       this.currentTypeModule = declSf;
     }
     try {
@@ -2830,10 +2853,10 @@ class Emitter {
       const bodyLines: string[] = [];
       bodyLines.push("{");
       bodyLines.push(
-        `  topaz_class_${info.name} *${TOPAZ_THIS} = (topaz_class_${info.name} *)topaz_arena_calloc(1, sizeof(*${TOPAZ_THIS}));`,
+        `  topaz_class_${info.name} *${topazThis()} = (topaz_class_${info.name} *)topaz_arena_calloc(1, sizeof(*${topazThis()}));`,
       );
       bodyLines.push(
-        `  ${TOPAZ_THIS}->__topaz_class_tag = &topaz_class_${info.name}_tag;`,
+        `  ${topazThis()}->__topaz_class_tag = &topaz_class_${info.name}_tag;`,
       );
       this.emitFieldInitializers(info, bodyLines);
       // Phase 1.5-6 prep: positional all-args auto-ctor (anonymous class
@@ -2843,7 +2866,7 @@ class Emitter {
       // in field order.
       if (!ctor.decl && ctor.params.length > 0) {
         for (const p of ctor.params) {
-          bodyLines.push(`  ${TOPAZ_THIS}->${p.name} = ${p.name};`);
+          bodyLines.push(`  ${topazThis()}->${p.name} = ${p.name};`);
         }
       }
       // Phase 1.5-6 prep: auto-synthesized ctors (decl === undefined) have no
@@ -2851,18 +2874,17 @@ class Emitter {
       if (ctor.decl) {
         for (const s of ctor.decl.body.stmts) {
           if (s.kind === "return_stmt") {
-            throw new CodegenError(s, "`return` inside a constructor is unsupported");
+            throw new CodegenError((s).pos, true, "`return` inside a constructor is unsupported");
           }
           bodyLines.push(this.emitStatement(s, 1));
         }
       }
-      bodyLines.push(`  return ${TOPAZ_THIS};`);
+      bodyLines.push(`  return ${topazThis()};`);
       bodyLines.push("}");
       return `${this.constructorSignature(info)} ${bodyLines.join("\n")}`;
     } finally {
       this.scope.pop();
       this.currentClass = undefined;
-      g_currentModule = savedG;
       this.currentTypeModule = savedT;
     }
   }
@@ -2884,7 +2906,7 @@ class Emitter {
       if (!init) continue;
       const fty = info.fields.get(fname)!;
       const initC = this.emitWithExpected(init, fty);
-      out.push(`  ${TOPAZ_THIS}->${fname} = ${initC};`);
+      out.push(`  ${topazThis()}->${fname} = ${initC};`);
     }
   }
 
@@ -3000,24 +3022,40 @@ class Emitter {
   // the pre-migration tsc-anchored errors.
   private typeErr(anchor: { pos: number }, message: string): CodegenError {
     const module = this.currentTypeModule;
-    if (!module) return new CodegenError(message);
-    const { line, col } = posToLineCol(module, anchor.pos);
-    return new CodegenError(`${module.filePath}:${line + 1}:${col + 1}: ${message}`);
+    if (!module) return new CodegenError(0, false, message);
+    const loc = codegenPosToLineCol(module, anchor.pos);
+    return new CodegenError(0, false, `${module.filePath}:${loc.line + 1}:${loc.col + 1}: ${message}`);
   }
 
-  // decl-land → emit/infer SCC boundary helper. Sets the ambient
-  // `g_currentModule` (so CodegenError can resolve Topaz-node positions) and
-  // `currentTypeModule` (so typeFromAnnotation reached from the SCC has a module
-  // for inline annotation positions), runs the SCC, and restores.
-  private withSf<T>(sf: SourceModule, fn: () => T): T {
-    const savedG = g_currentModule;
+  // decl-land → emit/infer SCC boundary helper. Sets `currentTypeModule` so
+  // typeFromAnnotation reached from the SCC has a module for inline annotation
+  // positions, runs the SCC, and restores.
+  private withSfVoid(sf: SourceModule, fn: () => number): void {
     const savedT = this.currentTypeModule;
-    g_currentModule = sf;
+    this.currentTypeModule = sf;
+    try {
+      fn();
+    } finally {
+      this.currentTypeModule = savedT;
+    }
+  }
+
+  private withSfString(sf: SourceModule, fn: () => string): string {
+    const savedT = this.currentTypeModule;
     this.currentTypeModule = sf;
     try {
       return fn();
     } finally {
-      g_currentModule = savedG;
+      this.currentTypeModule = savedT;
+    }
+  }
+
+  private withSfFunctionSig(sf: SourceModule, fn: () => FunctionSig): FunctionSig {
+    const savedT = this.currentTypeModule;
+    this.currentTypeModule = sf;
+    try {
+      return fn();
+    } finally {
       this.currentTypeModule = savedT;
     }
   }
@@ -3025,11 +3063,11 @@ class Emitter {
   // The statement / block is a Topaz node; set the ambient SourceModule so the
   // SCC can resolve positions, then emit directly.
   private emitStatementBoundary(stmt: Stmt, sf: SourceModule): string {
-    return this.withSf(sf, () => this.emitStatement(stmt, 1));
+    return this.withSfString(sf, () => this.emitStatement(stmt, 1));
   }
 
   private emitBlockBoundary(block: BlockStmt, sf: SourceModule): string {
-    return this.withSf(sf, () => this.emitBlock(block, 0));
+    return this.withSfString(sf, () => this.emitBlock(block, 0));
   }
 
   // Phase 1.5-6e-1: the type machine consumes Topaz `TypeNode` (ast.ts). `sf` is
@@ -3047,8 +3085,8 @@ class Emitter {
     this.currentTypeModule = sf;
     try {
       if (!node) throw this.typeErr(anchor, "type annotation required");
-      if (node.kind === "type_void") return T_VOID;
-      if (node.kind === "type_unknown") return T_UNKNOWN;
+      if (node.kind === "type_void") return tVoid();
+      if (node.kind === "type_unknown") return tUnknown();
       // Phase 1.5-3e: string literal type (`kind: "circle"`) for discriminators.
       if (node.kind === "type_str_lit") {
         const v = node.value;
@@ -3092,10 +3130,10 @@ class Emitter {
         // Resolve them first so they retain keyword priority over type params /
         // aliases / class names (matching the pre-migration keyword branches at
         // the top of this function).
-        if (refName === "number") return T_NUMBER;
-        if (refName === "boolean") return T_BOOLEAN;
-        if (refName === "string") return T_STRING;
-        if (refName === "undefined") return T_UNDEFINED;
+        if (refName === "number") return tNumber();
+        if (refName === "boolean") return tBoolean();
+        if (refName === "string") return tString();
+        if (refName === "undefined") return tUndefined();
         // Phase 1.4c-2: when emitting under an active type-parameter scope,
         // bare type references like `T` resolve through the substitution. Must
         // come before the class/interface lookup so that a class declared with
@@ -3140,7 +3178,7 @@ class Emitter {
           if (node.typeArgs.length !== 1) {
             throw this.typeErr(node, "Array<T> requires exactly one type argument");
           }
-          const elem = this.typeFromAnnotation(node.typeArgs[0]!, node, sf);
+          const elem = this.typeFromAnnotation(node.typeArgs[0], node, sf);
           this.assertNotVoid(elem, node, "Array element");
           const arr = arrayOf(elem);
           if (!arr) {
@@ -3153,9 +3191,9 @@ class Emitter {
           if (node.typeArgs.length !== 2) {
             throw this.typeErr(node, "Map<K, V> requires exactly two type arguments");
           }
-          const k = this.typeFromAnnotation(node.typeArgs[0]!, node, sf);
+          const k = this.typeFromAnnotation(node.typeArgs[0], node, sf);
           this.assertNotVoid(k, node, "Map key");
-          const v = this.typeFromAnnotation(node.typeArgs[1]!, node, sf);
+          const v = this.typeFromAnnotation(node.typeArgs[1], node, sf);
           this.assertNotVoid(v, node, "Map value");
           const m = mapOf(k, v);
           if (!m) {
@@ -3168,7 +3206,7 @@ class Emitter {
           if (node.typeArgs.length !== 1) {
             throw this.typeErr(node, "Set<T> requires exactly one type argument");
           }
-          const elem = this.typeFromAnnotation(node.typeArgs[0]!, node, sf);
+          const elem = this.typeFromAnnotation(node.typeArgs[0], node, sf);
           this.assertNotVoid(elem, node, "Set element");
           const s = setOf(elem);
           if (!s) {
@@ -3185,7 +3223,7 @@ class Emitter {
           if (node.typeArgs.length !== 1) {
             throw this.typeErr(node, "Iterator<T> requires exactly one type argument");
           }
-          const elem = this.typeFromAnnotation(node.typeArgs[0]!, node, sf);
+          const elem = this.typeFromAnnotation(node.typeArgs[0], node, sf);
           this.assertNotVoid(elem, node, "Iterator element");
           if (
             elem.kind !== "number" && elem.kind !== "boolean" && elem.kind !== "string"
@@ -3273,7 +3311,7 @@ class Emitter {
         // aliases short-circuit the dedupe path here. Field-fill has already
         // populated this anon (or will, if we're currently inside its own fill
         // pass). Either way the class type is the stable forward reference.
-        const preAllocated = this.preAllocatedAnons.get(node);
+        const preAllocated = this.getPreAllocatedAnonName(node);
         if (preAllocated !== undefined) {
           return classOf(preAllocated);
         }
@@ -3299,7 +3337,7 @@ class Emitter {
           // `f: T | undefined`. Lift here so structural dedupe (canonical key
           // includes typeIdent) collapses `{ f?: T }` and `{ f: T | undefined }`
           // to the same anon class.
-          const fty = m.isOptional ? makeUnion([annot, T_UNDEFINED]) : annot;
+          const fty = m.isOptional ? makeUnion([annot, tUndefined()]) : annot;
           if (m.isOptional) optionalFields.add(fname);
           fields.set(fname, fty);
         }
@@ -3389,34 +3427,31 @@ class Emitter {
   private inferArrowType(arrow: ArrowExpr, expectedType: TopazType | undefined): TopazType {
     const expectedFn = expectedType && expectedType.kind === "fn" ? expectedType : undefined;
     if (expectedFn && expectedFn.params.length !== arrow.params.length) {
-      throw new CodegenError(
-        arrow,
-        `arrow function arity ${arrow.params.length} does not match expected type ${typeIdent(expectedFn)} (arity ${expectedFn.params.length})`,
-      );
+      throw new CodegenError((arrow).pos, true, `arrow function arity ${arrow.params.length} does not match expected type ${typeIdent(expectedFn)} (arity ${expectedFn.params.length})`);
     }
     const params: ParamInfo[] = [];
     for (let i = 0; i < arrow.params.length; i++) {
-      const p = arrow.params[i]!;
+      const p = arrow.params[i];
       let pt: TopazType;
       if (p.type) {
-        pt = this.typeFromAnnotation(p.type, p, g_currentModule!);
+        pt = this.typeFromAnnotation(p.type, p, this.currentTypeModule!);
       } else if (expectedFn) {
-        pt = expectedFn.params[i]!.type;
+        pt = expectedFn.params[i].type;
       } else {
-        throw new CodegenError(p, "arrow function parameter requires a type annotation (no contextual type available)");
+        throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
       }
       params.push({ name: p.name, type: pt, isOptional: false });
     }
     let returnType: TopazType;
     if (arrow.returnType) {
-      returnType = this.typeFromAnnotation(arrow.returnType, arrow, g_currentModule!);
+      returnType = this.typeFromAnnotation(arrow.returnType, arrow, this.currentTypeModule!);
     } else if (expectedFn) {
       returnType = expectedFn.returnType;
     } else {
-      throw new CodegenError(arrow, "arrow function requires an explicit return type annotation (no contextual type available)");
+      throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
     }
     if (returnType.kind === "void") {
-      throw new CodegenError(arrow, "arrow functions cannot return `void` (Phase 1.5-6 prep)");
+      throw new CodegenError((arrow).pos, true, "arrow functions cannot return `void` (Phase 1.5-6 prep)");
     }
     return { kind: "fn", params, returnType };
   }
@@ -3434,39 +3469,33 @@ class Emitter {
   // call argument types are checked).
   private inferCallbackFn(
     cb: Expr,
-    paramTypes: readonly TopazType[],
+    paramTypes: Array<TopazType>,
     label: string,
-  ): Extract<TopazType, { kind: "fn" }> {
+  ): FnTopazType {
     if (cb.kind === "arrow_expr") {
       if (cb.params.length !== paramTypes.length) {
-        throw new CodegenError(
-          cb,
-          `${label} callback arity ${cb.params.length} does not match expected ${paramTypes.length}`,
-        );
+        throw new CodegenError((cb).pos, true, `${label} callback arity ${cb.params.length} does not match expected ${paramTypes.length}`);
       }
       const params: ParamInfo[] = [];
       const seenNames = new Set<string>();
       for (let i = 0; i < cb.params.length; i++) {
-        const p = cb.params[i]!;
-        const pt = paramTypes[i]!;
+        const p = cb.params[i];
+        const pt = paramTypes[i];
         if (p.type) {
-          const annot = this.typeFromAnnotation(p.type, p, g_currentModule!);
+          const annot = this.typeFromAnnotation(p.type, p, this.currentTypeModule!);
           if (!typeEq(annot, pt)) {
-            throw new CodegenError(
-              p,
-              `${label} callback parameter type ${typeIdent(annot)} does not match expected ${typeIdent(pt)}`,
-            );
+            throw new CodegenError((p).pos, true, `${label} callback parameter type ${typeIdent(annot)} does not match expected ${typeIdent(pt)}`);
           }
         }
         if (seenNames.has(p.name)) {
-          throw new CodegenError(p, `duplicate parameter name '${p.name}'`);
+          throw new CodegenError((p).pos, true, `duplicate parameter name '${p.name}'`);
         }
         seenNames.add(p.name);
         params.push({ name: p.name, type: pt, isOptional: false });
       }
       let returnType: TopazType;
       if (cb.returnType) {
-        returnType = this.typeFromAnnotation(cb.returnType, cb, g_currentModule!);
+        returnType = this.typeFromAnnotation(cb.returnType, cb, this.currentTypeModule!);
       } else if (cb.body.kind === "arrow_expr_body") {
         // Expression body: push the params into a fresh scope so inferType
         // can resolve identifier references to them, then pop. We don't
@@ -3483,32 +3512,23 @@ class Emitter {
           this.scope.pop();
         }
       } else {
-        throw new CodegenError(
-          cb,
-          `block-bodied arrow callback requires an explicit return type annotation`,
-        );
+        throw new CodegenError((cb).pos, true, `block-bodied arrow callback requires an explicit return type annotation`);
       }
       if (returnType.kind === "void") {
-        throw new CodegenError(cb, `${label} callback cannot return \`void\` (Phase 1.5-6 prep)`);
+        throw new CodegenError((cb).pos, true, `${label} callback cannot return \`void\` (Phase 1.5-6 prep)`);
       }
       return { kind: "fn", params, returnType };
     }
     const t = this.inferType(cb);
     if (t.kind !== "fn") {
-      throw new CodegenError(cb, `${label} callback must be a function value, got ${typeIdent(t)}`);
+      throw new CodegenError((cb).pos, true, `${label} callback must be a function value, got ${typeIdent(t)}`);
     }
     if (t.params.length !== paramTypes.length) {
-      throw new CodegenError(
-        cb,
-        `${label} callback arity ${t.params.length} does not match expected ${paramTypes.length}`,
-      );
+      throw new CodegenError((cb).pos, true, `${label} callback arity ${t.params.length} does not match expected ${paramTypes.length}`);
     }
     for (let i = 0; i < paramTypes.length; i++) {
-      if (!typeEq(t.params[i]!.type, paramTypes[i]!)) {
-        throw new CodegenError(
-          cb,
-          `${label} callback parameter ${i} type ${typeIdent(t.params[i]!.type)} does not match expected ${typeIdent(paramTypes[i]!)}`,
-        );
+      if (!typeEq(t.params[i].type, paramTypes[i])) {
+        throw new CodegenError((cb).pos, true, `${label} callback parameter ${i} type ${typeIdent(t.params[i].type)} does not match expected ${typeIdent(paramTypes[i])}`);
       }
     }
     return t;
@@ -3521,7 +3541,7 @@ class Emitter {
   // arrows with no captures (env is just NULL) so the call site dispatch is
   // uniform.
   private emitFnTypedef(t: TopazType): string {
-    if (t.kind !== "fn") throw new Error("emitFnTypedef: not a fn type");
+    if (t.kind !== "fn") throw new CodegenError(0, false, "emitFnTypedef: not a fn type");
     const name = typeIdent(t);
     const ret = cTypeName(t.returnType);
     const paramList = t.params.length === 0
@@ -3554,29 +3574,26 @@ class Emitter {
     // params are rejected in convert). Names must be unique.
     const expectedFn = expectedType && expectedType.kind === "fn" ? expectedType : undefined;
     if (expectedFn && expectedFn.params.length !== arrow.params.length) {
-      throw new CodegenError(
-        arrow,
-        `arrow function arity ${arrow.params.length} does not match expected type ${typeIdent(expectedFn)} (arity ${expectedFn.params.length})`,
-      );
+      throw new CodegenError((arrow).pos, true, `arrow function arity ${arrow.params.length} does not match expected type ${typeIdent(expectedFn)} (arity ${expectedFn.params.length})`);
     }
     const params: ParamInfo[] = [];
     const seenNames = new Set<string>();
     for (let i = 0; i < arrow.params.length; i++) {
-      const p = arrow.params[i]!;
+      const p = arrow.params[i];
       let pt: TopazType;
       if (p.type) {
-        pt = this.typeFromAnnotation(p.type, p, g_currentModule!);
+        pt = this.typeFromAnnotation(p.type, p, this.currentTypeModule!);
       } else if (expectedFn) {
-        pt = expectedFn.params[i]!.type;
+        pt = expectedFn.params[i].type;
       } else {
-        throw new CodegenError(p, "arrow function parameter requires a type annotation (no contextual type available)");
+        throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
       }
       this.assertNotVoid(pt, p, "arrow parameter");
       if (pt.kind === "fn") {
-        throw new CodegenError(p, "nested fn types in arrow parameters are unsupported (Phase 1.5-3.5e)");
+        throw new CodegenError((p).pos, true, "nested fn types in arrow parameters are unsupported (Phase 1.5-3.5e)");
       }
       if (seenNames.has(p.name)) {
-        throw new CodegenError(p, `duplicate parameter name '${p.name}'`);
+        throw new CodegenError((p).pos, true, `duplicate parameter name '${p.name}'`);
       }
       seenNames.add(p.name);
       params.push({ name: p.name, type: pt, isOptional: false });
@@ -3586,21 +3603,21 @@ class Emitter {
     // an expected fn type supplies it.
     let returnType: TopazType;
     if (arrow.returnType) {
-      returnType = this.typeFromAnnotation(arrow.returnType, arrow, g_currentModule!);
+      returnType = this.typeFromAnnotation(arrow.returnType, arrow, this.currentTypeModule!);
     } else if (expectedFn) {
       returnType = expectedFn.returnType;
     } else {
-      throw new CodegenError(arrow, "arrow function requires an explicit return type annotation (no contextual type available)");
+      throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
     }
     // Phase 1.5-6 prep: void arrow return types are gated together with fn-
     // type return voidness — the call-site dispatch yields a value, expression
     // body becomes `return <expr>`, and we'd need to special-case both. Keep
     // void confined to function / method declarations for now.
     if (returnType.kind === "void") {
-      throw new CodegenError(arrow, "arrow functions cannot return `void` (Phase 1.5-6 prep)");
+      throw new CodegenError((arrow).pos, true, "arrow functions cannot return `void` (Phase 1.5-6 prep)");
     }
     if (returnType.kind === "fn") {
-      throw new CodegenError(arrow, "nested fn types in arrow return position are unsupported (Phase 1.5-3.5e)");
+      throw new CodegenError((arrow).pos, true, "nested fn types in arrow return position are unsupported (Phase 1.5-3.5e)");
     }
 
     const arrowType: TopazType = { kind: "fn", params, returnType };
@@ -3619,9 +3636,15 @@ class Emitter {
     this.collectCaptures(arrow, new Set(params.map((p) => p.name)), captures);
 
     const envIsEmpty = captures.size === 0;
-    const envTypedef = envIsEmpty
-      ? ""
-      : `typedef struct ${envName} {\n${[...captures.entries()].map(([n, t]) => `  ${cTypeName(t)} ${n};`).join("\n")}\n} ${envName};`;
+    let envTypedef = "";
+    if (!envIsEmpty) {
+      const fieldLines: string[] = [];
+      for (const captureName of captures.keys()) {
+        const captureType = captures.get(captureName)!;
+        fieldLines.push(`  ${cTypeName(captureType)} ${captureName};`);
+      }
+      envTypedef = `typedef struct ${envName} {\n${fieldLines.join("\n")}\n} ${envName};`;
+    }
 
     // Emit the body with a barrier in place. Set captureContext so identifier
     // emission can route reads through `((${envName} *)__topaz_env)->name`
@@ -3689,7 +3712,8 @@ class Emitter {
       return `((${fnTypeName}){ .fn = (${cTypeName(returnType)}(*)(void *${params.map((p) => ", " + cTypeName(p.type)).join("")}))${fnName}, .env = NULL })`;
     }
     const envExprParts: string[] = [];
-    for (const [name, t] of captures) {
+    for (const name of captures.keys()) {
+      const t = captures.get(name)!;
       // Emit each capture using the *outer* scope. The barrier is already
       // popped, so a plain emitExpression reads from the correct frame.
       // Use a fresh tmp-free expression: re-emit the identifier the same way
@@ -3706,7 +3730,7 @@ class Emitter {
   // dunion / unknown the same way emitExpression's identifier branch does.
   private emitCapturedIdentifier(name: string, _capturedType: TopazType, anchor: { pos: number }): string {
     const b = this.scope.lookup(name);
-    if (!b) throw new CodegenError(anchor, `capture '${name}' is not visible at the arrow construction site`);
+    if (!b) throw new CodegenError((anchor).pos, true, `capture '${name}' is not visible at the arrow construction site`);
     const base = this.scope.lookupBase(name)!;
     if (isScalarOptUnion(base.type) && !typeEq(base.type, b.type)) {
       return `(${name}).value`;
@@ -3736,7 +3760,7 @@ class Emitter {
   // scope before we leave outer's emit.
   private collectCaptures(
     arrow: ArrowExpr,
-    paramNames: ReadonlySet<string>,
+    paramNames: Set<string>,
     captures: Map<string, TopazType>,
   ): void {
     const locals = new Set<string>(paramNames);
@@ -3927,18 +3951,15 @@ class Emitter {
 
     if (expr.typeArgs.length > 0) {
       if (expr.typeArgs.length !== generic.typeParams.length) {
-        throw new CodegenError(
-          expr,
-          `${callee.name} expects ${generic.typeParams.length} type argument(s), got ${expr.typeArgs.length}`,
-        );
+        throw new CodegenError((expr).pos, true, `${callee.name} expects ${generic.typeParams.length} type argument(s), got ${expr.typeArgs.length}`);
       }
       for (let i = 0; i < generic.typeParams.length; i++) {
         // Type arguments can themselves reference the surrounding scope's
         // type parameters (when a generic body calls another generic), so
         // typeFromAnnotation must run with the outer typeParamScope still
         // active. We don't swap it here.
-        const t = this.typeFromAnnotation(expr.typeArgs[i]!, expr, g_currentModule!);
-        subs.set(generic.typeParams[i]!, t);
+        const t = this.typeFromAnnotation(expr.typeArgs[i], expr, this.currentTypeModule!);
+        subs.set(generic.typeParams[i], t);
       }
     } else {
       // Best-effort inference: walk each parameter type node against the
@@ -3948,22 +3969,16 @@ class Emitter {
       // is the Topaz `FunctionDecl`; its `params[i].type` is a Topaz `TypeNode`
       // that `unifyTypeParam` walks.
       if (expr.args.length !== generic.decl.params.length) {
-        throw new CodegenError(
-          expr,
-          `${callee.name}() expects ${generic.decl.params.length} argument(s), got ${expr.args.length}`,
-        );
+        throw new CodegenError((expr).pos, true, `${callee.name}() expects ${generic.decl.params.length} argument(s), got ${expr.args.length}`);
       }
       for (let i = 0; i < generic.decl.params.length; i++) {
-        const param = generic.decl.params[i]!;
-        const argType = this.inferType(expr.args[i]!);
+        const param = generic.decl.params[i];
+        const argType = this.inferType(expr.args[i]);
         this.unifyTypeParam(param.type, argType, generic.typeParams, subs, expr);
       }
       for (const tp of generic.typeParams) {
         if (!subs.has(tp)) {
-          throw new CodegenError(
-            expr,
-            `cannot infer type parameter '${tp}' for ${callee.name}; provide explicit type arguments`,
-          );
+          throw new CodegenError((expr).pos, true, `cannot infer type parameter '${tp}' for ${callee.name}; provide explicit type arguments`);
         }
       }
     }
@@ -3983,7 +3998,7 @@ class Emitter {
     this.typeParamScope = subs;
     let sig: FunctionSig;
     try {
-      sig = this.withSf(generic.sf, () => {
+      sig = this.withSfFunctionSig(generic.sf, () => {
         const returnType = this.typeFromAnnotation(generic.decl.returnType, generic.decl, generic.sf);
         const params = this.collectParams(generic.decl.params, generic.sf);
         return { params, returnType };
@@ -4013,7 +4028,7 @@ class Emitter {
   // `this.genericClasses.has(refName)` before invoking).
   private instantiateGenericClass(
     refName: string,
-    typeArgNodes: readonly TypeNode[] | undefined,
+    typeArgNodes: Array<TypeNode> | undefined,
     anchor: { pos: number },
     sf: SourceModule,
   ): TopazType {
@@ -4029,8 +4044,8 @@ class Emitter {
     // current scope without swapping.
     const subs = new Map<string, TopazType>();
     for (let i = 0; i < generic.typeParams.length; i++) {
-      const t = this.typeFromAnnotation(typeArgNodes[i]!, anchor, sf);
-      subs.set(generic.typeParams[i]!, t);
+      const t = this.typeFromAnnotation(typeArgNodes[i], anchor, sf);
+      subs.set(generic.typeParams[i], t);
     }
     const typeArgs = generic.typeParams.map((tp) => subs.get(tp)!);
     const mangled = mangleMonomorph(generic.name, typeArgs);
@@ -4098,17 +4113,11 @@ class Emitter {
       const typeArgs = paramTypeNode.typeArgs;
       if (params.includes(refName)) {
         if (typeArgs.length > 0) {
-          throw new CodegenError(
-            paramTypeNode,
-            `type parameter '${refName}' cannot have type arguments`,
-          );
+          throw new CodegenError((paramTypeNode).pos, true, `type parameter '${refName}' cannot have type arguments`);
         }
         const existing = subs.get(refName);
         if (existing !== undefined && !typeEq(existing, argType)) {
-          throw new CodegenError(
-            anchor,
-            `type parameter '${refName}' inferred as both ${typeIdent(existing)} and ${typeIdent(argType)}`,
-          );
+          throw new CodegenError((anchor).pos, true, `type parameter '${refName}' inferred as both ${typeIdent(existing)} and ${typeIdent(argType)}`);
         }
         subs.set(refName, argType);
         return;
@@ -4117,7 +4126,7 @@ class Emitter {
         if (!isArrayType(argType)) return;
         const elem = arrayElem(argType);
         if (elem === undefined) return;
-        this.unifyTypeParam(typeArgs[0]!, elem, params, subs, anchor);
+        this.unifyTypeParam(typeArgs[0], elem, params, subs, anchor);
         return;
       }
       if (refName === "Map" && typeArgs.length === 2) {
@@ -4125,15 +4134,15 @@ class Emitter {
         const k = mapKey(argType);
         const v = mapValue(argType);
         if (k === undefined || v === undefined) return;
-        this.unifyTypeParam(typeArgs[0]!, k, params, subs, anchor);
-        this.unifyTypeParam(typeArgs[1]!, v, params, subs, anchor);
+        this.unifyTypeParam(typeArgs[0], k, params, subs, anchor);
+        this.unifyTypeParam(typeArgs[1], v, params, subs, anchor);
         return;
       }
       if (refName === "Set" && typeArgs.length === 1) {
         if (!isSetType(argType)) return;
         const elem = setElem(argType);
         if (elem === undefined) return;
-        this.unifyTypeParam(typeArgs[0]!, elem, params, subs, anchor);
+        this.unifyTypeParam(typeArgs[0], elem, params, subs, anchor);
         return;
       }
       // Phase 1.4c-3: generic class on the parameter side. The argument's
@@ -4147,7 +4156,7 @@ class Emitter {
         if (!argMono || argMono.origName !== refName) return;
         if (argMono.typeArgs.length !== typeArgs.length) return;
         for (let i = 0; i < typeArgs.length; i++) {
-          this.unifyTypeParam(typeArgs[i]!, argMono.typeArgs[i]!, params, subs, anchor);
+          this.unifyTypeParam(typeArgs[i], argMono.typeArgs[i], params, subs, anchor);
         }
         return;
       }
@@ -4194,7 +4203,7 @@ class Emitter {
     if (stmt.kind === "continue_stmt") return true;
     if (stmt.kind === "block_stmt") {
       if (stmt.stmts.length === 0) return false;
-      return this.alwaysExits(stmt.stmts[stmt.stmts.length - 1]!);
+      return this.alwaysExits(stmt.stmts[stmt.stmts.length - 1]);
     }
     if (stmt.kind === "if_stmt" && stmt.elseBranch) {
       return this.alwaysExits(stmt.thenBranch) && this.alwaysExits(stmt.elseBranch);
@@ -4266,7 +4275,7 @@ class Emitter {
       if (!inner) return undefined;
       return { name: varNode.name, type: inner };
     }
-    return { name: varNode.name, type: T_UNDEFINED };
+    return { name: varNode.name, type: tUndefined() };
   }
 
   // Phase 1.5-6 prep #19: interpret `<id>.<disc> === "lit"` (either argument
@@ -4281,22 +4290,23 @@ class Emitter {
     op: string,
     polarity: boolean,
   ): { name: string; type: TopazType } | undefined {
-    const isIdPA = (e: Expr): e is PropAccessExpr =>
-      e.kind === "prop_access" && !e.optional && e.receiver.kind === "ident";
-    let pa: PropAccessExpr;
+    let pa: PropAccessExpr | undefined;
+    let idName: string | undefined;
     let litText: string;
     const leftLit = stringLitText(cond.lhs);
     const rightLit = stringLitText(cond.rhs);
-    if (isIdPA(cond.lhs) && rightLit !== undefined) {
+    if (cond.lhs.kind === "prop_access" && !cond.lhs.optional && cond.lhs.receiver.kind === "ident" && rightLit !== undefined) {
       pa = cond.lhs;
+      idName = cond.lhs.receiver.name;
       litText = rightLit;
-    } else if (isIdPA(cond.rhs) && leftLit !== undefined) {
+    } else if (cond.rhs.kind === "prop_access" && !cond.rhs.optional && cond.rhs.receiver.kind === "ident" && leftLit !== undefined) {
       pa = cond.rhs;
+      idName = cond.rhs.receiver.name;
       litText = leftLit;
     } else {
       return undefined;
     }
-    const idName = (pa.receiver as IdentExpr).name;
+    if (!pa || !idName) return undefined;
     const b = this.scope.lookup(idName);
     if (!b || b.type.kind !== "dunion") return undefined;
     const dunion = b.type;
@@ -4323,14 +4333,11 @@ class Emitter {
 
     if (stmt.kind === "return_stmt") {
       if (!this.currentReturnType) {
-        throw new CodegenError(stmt, "`return` outside of a function or method");
+        throw new CodegenError((stmt).pos, true, "`return` outside of a function or method");
       }
       if (!stmt.value) {
         if (this.currentReturnType.kind !== "void") {
-          throw new CodegenError(
-            stmt,
-            `\`return;\` is only allowed in a void-returning function (current return type is ${typeIdent(this.currentReturnType)})`,
-          );
+          throw new CodegenError((stmt).pos, true, `\`return;\` is only allowed in a void-returning function (current return type is ${typeIdent(this.currentReturnType)})`);
         }
         if (this.liveTryFrames > 0) {
           return `${pad}{ ${this.popFrames()}return; }`;
@@ -4338,10 +4345,7 @@ class Emitter {
         return `${pad}return;`;
       }
       if (this.currentReturnType.kind === "void") {
-        throw new CodegenError(
-          stmt,
-          "`return <expr>;` is not allowed in a void-returning function (use a bare `return;` or remove it)",
-        );
+        throw new CodegenError((stmt).pos, true, "`return <expr>;` is not allowed in a void-returning function (use a bare `return;` or remove it)");
       }
       const retExpr = this.emitWithExpected(stmt.value, this.currentReturnType);
       if (this.liveTryFrames > 0) {
@@ -4361,8 +4365,8 @@ class Emitter {
     }
 
     if (stmt.kind === "var_decl") {
-      const { type, cName, initStr } = this.declareVar(stmt, stmt.declKind === "const");
-      return `${pad}${cTypeName(type)} ${cName}${initStr};`;
+      const declared = this.declareVar(stmt, stmt.declKind === "const");
+      return `${pad}${cTypeName(declared.type)} ${declared.cName}${declared.initStr};`;
     }
 
     if (stmt.kind === "var_destr_decl") {
@@ -4370,7 +4374,7 @@ class Emitter {
     }
 
     if (stmt.kind === "if_stmt") {
-      this.expectType(stmt.cond, T_BOOLEAN);
+      this.expectType(stmt.cond, tBoolean());
       const cond = this.emitExpression(stmt.cond);
       // Phase 1.5-3d: extract narrowings BEFORE emitting branches so each
       // side sees the right narrowed view of the variable.
@@ -4386,7 +4390,7 @@ class Emitter {
     }
 
     if (stmt.kind === "while_stmt") {
-      this.expectType(stmt.cond, T_BOOLEAN);
+      this.expectType(stmt.cond, tBoolean());
       const cond = this.emitExpression(stmt.cond);
       this.loopCtx.push("loop");
       let body: string;
@@ -4399,7 +4403,7 @@ class Emitter {
     }
 
     if (stmt.kind === "do_while_stmt") {
-      this.expectType(stmt.cond, T_BOOLEAN);
+      this.expectType(stmt.cond, tBoolean());
       const cond = this.emitExpression(stmt.cond);
       this.loopCtx.push("loop");
       let body: string;
@@ -4447,7 +4451,7 @@ class Emitter {
       return this.emitTryStatement(stmt, indent);
     }
 
-    unsupported(stmt, "statement");
+    throw unsupported(stmt, "statement");
   }
 
   // Phase 1.5-1: throw a class instance. The runtime helper expects `void *`
@@ -4458,10 +4462,7 @@ class Emitter {
     const pad = "  ".repeat(indent);
     const t = this.inferType(stmt.value);
     if (!isClassType(t)) {
-      throw new CodegenError(
-        stmt.value,
-        `throw value must be a class instance (got ${typeIdent(t)})`,
-      );
+      throw new CodegenError((stmt.value).pos, true, `throw value must be a class instance (got ${typeIdent(t)})`);
     }
     return `${pad}topaz_throw(${this.emitExpression(stmt.value)});`;
   }
@@ -4481,17 +4482,14 @@ class Emitter {
   private emitTryStatement(stmt: TryStmt, indent: number): string {
     const pad = "  ".repeat(indent);
     if (stmt.finallyBlock) {
-      throw new CodegenError(stmt.finallyBlock, "`finally` is unsupported (Phase 1.5-1)");
+      throw new CodegenError((stmt.finallyBlock).pos, true, "`finally` is unsupported (Phase 1.5-1)");
     }
     if (!stmt.catchClause) {
-      throw new CodegenError(stmt, "`try` without a `catch` clause is unsupported");
+      throw new CodegenError((stmt).pos, true, "`try` without a `catch` clause is unsupported");
     }
     const catchClause = stmt.catchClause;
     if (!catchClause.bindingName) {
-      throw new CodegenError(
-        catchClause,
-        "`catch` clause requires a binding (e.g. `catch (e: ClassName)`)",
-      );
+      throw new CodegenError((catchClause).pos, true, "`catch` clause requires a binding (e.g. `catch (e: ClassName)`)");
     }
     // Phase 1.5-3f: missing annotation defaults to `unknown`, matching TS's
     // strict-mode `catch (e)` type. `: unknown` is also accepted explicitly.
@@ -4499,14 +4497,11 @@ class Emitter {
     // touching fields/methods.
     let errType: TopazType;
     if (!catchClause.bindingType) {
-      errType = T_UNKNOWN;
+      errType = tUnknown();
     } else {
-      errType = this.typeFromAnnotation(catchClause.bindingType, catchClause, g_currentModule!);
+      errType = this.typeFromAnnotation(catchClause.bindingType, catchClause, this.currentTypeModule!);
       if (errType.kind !== "unknown" && !isClassType(errType)) {
-        throw new CodegenError(
-          catchClause.bindingType,
-          `\`catch\` binding type must be a class or \`unknown\` (got ${typeIdent(errType)})`,
-        );
+        throw new CodegenError((catchClause.bindingType).pos, true, `\`catch\` binding type must be a class or \`unknown\` (got ${typeIdent(errType)})`);
       }
     }
     this.checkTryBodyNoEscape(stmt.tryBlock);
@@ -4614,15 +4609,9 @@ class Emitter {
     const walk = (s: Stmt): void => {
       switch (s.kind) {
         case "break_stmt":
-          throw new CodegenError(
-            s,
-            "`break` inside a `try` body is unsupported (would skip topaz_try_pop); lift the loop out of the try",
-          );
+          throw new CodegenError((s).pos, true, "`break` inside a `try` body is unsupported (would skip topaz_try_pop); lift the loop out of the try");
         case "continue_stmt":
-          throw new CodegenError(
-            s,
-            "`continue` inside a `try` body is unsupported (would skip topaz_try_pop); lift the loop out of the try",
-          );
+          throw new CodegenError((s).pos, true, "`continue` inside a `try` body is unsupported (would skip topaz_try_pop); lift the loop out of the try");
         case "expr_stmt": walkExpr(s.expr); return;
         case "var_decl": if (s.init) walkExpr(s.init); return;
         case "var_destr_decl": walkExpr(s.init); return;
@@ -4715,13 +4704,14 @@ class Emitter {
   // mismatch, etc.) — those fall through to the regular emitVarDecls path
   // inside main() body.
   private tryHoistModuleConst(stmt: Stmt, sf: SourceModule): string | undefined {
+    if (stmt.kind !== "var_decl") return undefined;
     if (!this.canHoistModuleConst(stmt, sf)) return undefined;
-    const d = stmt as VarDeclStmt;
+    const d = stmt;
     const lit = this.tryScalarLiteralInit(d.init!)!;
-    let type: TopazType = lit.type;
-    if (d.type) type = this.typeFromAnnotation(d.type, d, sf);
-    this.scope.declare(d.name, type, /* isConst */ true, d);
-    return `static const ${cTypeName(type)} ${d.name} = ${lit.cExpr};`;
+    let hoistedType: TopazType = lit.type;
+    if (d.type) hoistedType = this.typeFromAnnotation(d.type, d, sf);
+    this.scope.declare(d.name, hoistedType, /* isConst */ true, d);
+    return `static const ${cTypeName(hoistedType)} ${d.name} = ${lit.cExpr};`;
   }
 
   // Phase 1.5-6 prep #9: recognize the set of initializers that are
@@ -4736,10 +4726,10 @@ class Emitter {
   ): { type: TopazType; cExpr: string } | undefined {
     if (expr.kind === "num_lit") {
       const t = expr.text;
-      return { type: T_NUMBER, cExpr: /[.eE]/.test(t) ? t : `${t}.0` };
+      return { type: tNumber(), cExpr: hasNumberDecimalMarker(t) ? t : `${t}.0` };
     }
     if (expr.kind === "bool_lit") {
-      return { type: T_BOOLEAN, cExpr: expr.value ? "true" : "false" };
+      return { type: tBoolean(), cExpr: expr.value ? "true" : "false" };
     }
     if (
       expr.kind === "prefix_op" &&
@@ -4747,8 +4737,8 @@ class Emitter {
       expr.operand.kind === "num_lit"
     ) {
       const t = expr.operand.text;
-      const num = /[.eE]/.test(t) ? t : `${t}.0`;
-      return { type: T_NUMBER, cExpr: `${expr.op}${num}` };
+      const num = hasNumberDecimalMarker(t) ? t : `${t}.0`;
+      return { type: tNumber(), cExpr: `${expr.op}${num}` };
     }
     return undefined;
   }
@@ -4776,7 +4766,7 @@ class Emitter {
     // now live in convert (`convertVarDeclList`). The empty-pattern check and
     // the receiver-shape / field-existence semantic checks stay here.
     if (decl.bindings.length === 0) {
-      throw new CodegenError(decl, "empty object destructuring pattern is unsupported");
+      throw new CodegenError((decl).pos, true, "empty object destructuring pattern is unsupported");
     }
 
     const recvType = this.inferType(decl.init);
@@ -4796,7 +4786,7 @@ class Emitter {
     if (isClassType(recvType)) {
       const cls = this.classes.get(classNameOf(recvType)!);
       if (!cls) {
-        throw new CodegenError(decl, `internal: class '${classNameOf(recvType)!}' not registered`);
+        throw new CodegenError((decl).pos, true, `internal: class '${classNameOf(recvType)!}' not registered`);
       }
       fields = cls.fields;
       methods = new Set(cls.methods.keys());
@@ -4805,42 +4795,27 @@ class Emitter {
     } else if (isInterfaceType(recvType)) {
       const iface = this.interfaces.get(interfaceNameOf(recvType)!);
       if (!iface) {
-        throw new CodegenError(decl, `internal: interface '${interfaceNameOf(recvType)!}' not registered`);
+        throw new CodegenError((decl).pos, true, `internal: interface '${interfaceNameOf(recvType)!}' not registered`);
       }
       fields = iface.fields;
       methods = new Set(iface.methods.keys());
       receiverKind = "iface";
       receiverName = iface.name;
     } else if (recvType.kind === "union") {
-      throw new CodegenError(
-        decl,
-        `object destructuring on \`${typeIdent(recvType)}\` requires narrowing first (e.g. \`if (x !== undefined)\` or \`x!\`)`,
-      );
+      throw new CodegenError((decl).pos, true, `object destructuring on \`${typeIdent(recvType)}\` requires narrowing first (e.g. \`if (x !== undefined)\` or \`x!\`)`);
     } else if (recvType.kind === "dunion") {
-      throw new CodegenError(
-        decl,
-        "object destructuring on a discriminated union is unsupported (narrow with `switch (x.kind)` first)",
-      );
+      throw new CodegenError((decl).pos, true, "object destructuring on a discriminated union is unsupported (narrow with `switch (x.kind)` first)");
     } else {
-      throw new CodegenError(
-        decl,
-        `object destructuring requires a class or interface receiver; got ${typeIdent(recvType)}`,
-      );
+      throw new CodegenError((decl).pos, true, `object destructuring requires a class or interface receiver; got ${typeIdent(recvType)}`);
     }
 
     for (const b of decl.bindings) {
       const fname = b.name;
       if (!fields.has(fname)) {
         if (methods.has(fname)) {
-          throw new CodegenError(
-            b,
-            `'${fname}' is a method of '${receiverName}', not a field — methods cannot be destructured (method-as-value is unsupported)`,
-          );
+          throw new CodegenError((b).pos, true, `'${fname}' is a method of '${receiverName}', not a field - methods cannot be destructured (method-as-value is unsupported)`);
         }
-        throw new CodegenError(
-          b,
-          `${receiverKind} '${receiverName}' has no field '${fname}'`,
-        );
+        throw new CodegenError((b).pos, true, `${receiverKind} '${receiverName}' has no field '${fname}'`);
       }
     }
 
@@ -4873,19 +4848,19 @@ class Emitter {
     // with no initializer is rejected here (let / const require an initializer
     // in this subset).
     if (!decl.init) {
-      throw new CodegenError(decl, "variable declaration must have an initializer");
+      throw new CodegenError((decl).pos, true, "variable declaration must have an initializer");
     }
     const name = decl.name;
     const init = decl.init;
 
-    let type: TopazType;
+    let declaredType: TopazType;
     let initExpr: string;
     if (decl.type) {
-      type = this.typeFromAnnotation(decl.type, decl, g_currentModule!);
-      this.assertNotVoid(type, decl, "variable type");
+      declaredType = this.typeFromAnnotation(decl.type, decl, this.currentTypeModule!);
+      this.assertNotVoid(declaredType, decl, "variable type");
       // emitWithExpected threads `type` through ArrayLiteral / NewExpression
       // context typing and applies class -> interface coercion when needed.
-      initExpr = this.emitWithExpected(init, type);
+      initExpr = this.emitWithExpected(init, declaredType);
       // Phase 1.5-6 prep: initializer narrowing. `const x: U = init` where U is
       // a discriminated union and init's static type is a concrete variant
       // keeps the narrowed variant for subsequent reads (tsc CFA narrows the
@@ -4904,12 +4879,12 @@ class Emitter {
         init.kind !== "object_lit" &&
         init.kind !== "array_lit" &&
         init.kind !== "arrow_expr";
-      if (isConst && type.kind === "dunion" && initBareTypeable) {
+      if (isConst && declaredType.kind === "dunion" && initBareTypeable) {
         const initType = this.inferType(init);
-        if (isClassType(initType) && type.variants.includes(classNameOf(initType)!)) {
-          this.scope.declare(name, type, isConst, decl);
+        if (isClassType(initType) && declaredType.variants.includes(classNameOf(initType)!)) {
+          this.scope.declare(name, declaredType, isConst, decl);
           this.scope.narrow(name, initType);
-          return { type, cName: name, initStr: ` = ${initExpr}` };
+          return { type: declaredType, cName: name, initStr: ` = ${initExpr}` };
         }
       }
     } else {
@@ -4919,23 +4894,20 @@ class Emitter {
         (init.callee.name === "Map" || init.callee.name === "Set") &&
         init.typeArgs.length === 0;
       if (initIsBareNew) {
-        throw new CodegenError(
-          init,
-          "cannot infer constructor type arguments; write `new Map<K, V>()` / `new Set<T>()` or annotate the binding",
-        );
+        throw new CodegenError((init).pos, true, "cannot infer constructor type arguments; write `new Map<K, V>()` / `new Set<T>()` or annotate the binding");
       }
-      type = this.inferType(init);
-      this.assertNotVoid(type, decl, "variable initializer (void-returning call cannot be stored)");
+      declaredType = this.inferType(init);
+      this.assertNotVoid(declaredType, decl, "variable initializer (void-returning call cannot be stored)");
       if (init.kind === "array_lit") {
-        initExpr = this.emitArrayLiteral(init, type);
+        initExpr = this.emitArrayLiteral(init, declaredType);
       } else if (init.kind === "new_expr") {
-        initExpr = this.emitNewExpression(init, type);
+        initExpr = this.emitNewExpression(init, declaredType);
       } else {
         initExpr = this.emitExpression(init);
       }
     }
-    this.scope.declare(name, type, isConst, decl);
-    return { type, cName: name, initStr: ` = ${initExpr}` };
+    this.scope.declare(name, declaredType, isConst, decl);
+    return { type: declaredType, cName: name, initStr: ` = ${initExpr}` };
   }
 
   private emitForStatement(stmt: ForStmt, indent: number): string {
@@ -4948,8 +4920,8 @@ class Emitter {
           // `for_init_decl.decl` is a single `var_decl`; convert already split
           // out / rejected destructuring and multi-decl for-init.
           const d = stmt.init.decl;
-          const { type, cName, initStr: vInit } = this.declareVar(d, d.declKind === "const");
-          initStr = `${cTypeName(type)} ${cName}${vInit}`;
+          const declared = this.declareVar(d, d.declKind === "const");
+          initStr = `${cTypeName(declared.type)} ${declared.cName}${declared.initStr}`;
         } else {
           initStr = this.emitExpression(stmt.init.expr);
         }
@@ -4960,7 +4932,7 @@ class Emitter {
       // optional above (initStr / incrStr stay empty when omitted).
       let condStr = "";
       if (stmt.cond) {
-        this.expectType(stmt.cond, T_BOOLEAN);
+        this.expectType(stmt.cond, tBoolean());
         condStr = this.emitExpression(stmt.cond);
       }
       const incrStr = stmt.update ? this.emitExpression(stmt.update) : "";
@@ -5041,14 +5013,11 @@ class Emitter {
         const baseType = this.inferType(callee.receiver);
         if (isMapType(baseType) || isSetType(baseType)) {
           if (callExpr.args.length !== 0) {
-            throw new CodegenError(callExpr, `.${methodName}() takes no arguments`);
+            throw new CodegenError((callExpr).pos, true, `.${methodName}() takes no arguments`);
           }
           if (methodName === "entries") {
             if (binding.kind !== "for_of_pair") {
-              throw new CodegenError(
-                stmt,
-                "for-of over .entries() requires destructuring binding `for (const [k, v] of ...)`",
-              );
+              throw new CodegenError((stmt).pos, true, "for-of over .entries() requires destructuring binding `for (const [k, v] of ...)`");
             }
             let keyType: TopazType;
             let valueType: TopazType;
@@ -5073,13 +5042,10 @@ class Emitter {
           }
           // .values() / .keys() — single binding required.
           if (binding.kind !== "for_of_single") {
-            throw new CodegenError(
-              stmt,
-              `for-of over .${methodName}() takes a single binding, not destructuring`,
-            );
+            throw new CodegenError((stmt).pos, true, `for-of over .${methodName}() takes a single binding, not destructuring`);
           }
           let bindType: TopazType;
-          let field: "key" | "value";
+          let field: string;
           if (isMapType(baseType)) {
             this.recordMapMonomorph(baseType);
             if (methodName === "values") {
@@ -5109,10 +5075,7 @@ class Emitter {
     // and `[a, b] = arr` on an Array<T> would require T|undefined semantics
     // for missing elements which we don't want to leak in for-of binding).
     if (binding.kind === "for_of_pair") {
-      throw new CodegenError(
-        stmt,
-        "destructuring binding in for-of is only supported for .entries() on Map / Set",
-      );
+      throw new CodegenError((stmt).pos, true, "destructuring binding in for-of is only supported for .entries() on Map / Set");
     }
     const bindName = binding.name;
 
@@ -5150,21 +5113,15 @@ class Emitter {
       } else if (rhsType.kind === "string") {
         hint = " (string iteration is unsupported; index with `[i]` instead)";
       }
-      throw new CodegenError(
-        stmt.source,
-        `for-of requires an Array<T>, Set<T>, Iterator<T>, Map.values(), Map.keys(), or Map.entries() (got ${typeIdent(rhsType)})${hint}`,
-      );
+      throw new CodegenError((stmt.source).pos, true, `for-of requires an Array<T>, Set<T>, Iterator<T>, Map.values(), Map.keys(), or Map.entries() (got ${typeIdent(rhsType)})${hint}`);
     }
     this.recordArrayMonomorph(rhsType);
     const elemType = arrayElem(rhsType)!;
 
     if (bindingType) {
-      const declared = this.typeFromAnnotation(bindingType, bindingType, g_currentModule!);
+      const declared = this.typeFromAnnotation(bindingType, bindingType, this.currentTypeModule!);
       if (!typeEq(declared, elemType)) {
-        throw new CodegenError(
-          bindingType,
-          `for-of binding type ${typeIdent(declared)} does not match array element type ${typeIdent(elemType)}`,
-        );
+        throw new CodegenError((bindingType).pos, true, `for-of binding type ${typeIdent(declared)} does not match array element type ${typeIdent(elemType)}`);
       }
     }
 
@@ -5232,11 +5189,11 @@ class Emitter {
     containerType: TopazType,
     recvExpr: Expr,
     bindSpec:
-      | { kind: "single"; name: string; field: "key" | "value"; type: TopazType }
+      | { kind: "single"; name: string; field: string; type: TopazType }
       | {
           kind: "pair";
-          firstName: string; firstField: "key" | "value"; firstType: TopazType;
-          secondName: string; secondField: "key" | "value"; secondType: TopazType;
+          firstName: string; firstField: string; firstType: TopazType;
+          secondName: string; secondField: string; secondType: TopazType;
         },
     bindingType: TypeNode | undefined,
     isConst: boolean,
@@ -5244,14 +5201,11 @@ class Emitter {
     const pad = "  ".repeat(indent);
 
     if (bindSpec.kind === "single" && bindingType) {
-      const declared = this.typeFromAnnotation(bindingType, bindingType, g_currentModule!);
+      const declared = this.typeFromAnnotation(bindingType, bindingType, this.currentTypeModule!);
       if (!typeEq(declared, bindSpec.type)) {
         const what =
           bindSpec.field === "value" ? "value" : (isMapType(containerType) ? "key" : "element");
-        throw new CodegenError(
-          bindingType,
-          `for-of binding type ${typeIdent(declared)} does not match ${what} type ${typeIdent(bindSpec.type)}`,
-        );
+        throw new CodegenError((bindingType).pos, true, `for-of binding type ${typeIdent(declared)} does not match ${what} type ${typeIdent(bindSpec.type)}`);
       }
     }
 
@@ -5323,7 +5277,7 @@ class Emitter {
   private emitForOfIteratorLowering(
     stmt: ForOfStmt,
     indent: number,
-    iterType: Extract<TopazType, { kind: "iter" }>,
+    iterType: IterTopazType,
     recvExpr: Expr,
     bindName: string,
     bindingType: TypeNode | undefined,
@@ -5333,12 +5287,9 @@ class Emitter {
     const bindType = iterType.elem;
 
     if (bindingType) {
-      const declared = this.typeFromAnnotation(bindingType, bindingType, g_currentModule!);
+      const declared = this.typeFromAnnotation(bindingType, bindingType, this.currentTypeModule!);
       if (!typeEq(declared, bindType)) {
-        throw new CodegenError(
-          bindingType,
-          `for-of binding type ${typeIdent(declared)} does not match iterator element type ${typeIdent(bindType)}`,
-        );
+        throw new CodegenError((bindingType).pos, true, `for-of binding type ${typeIdent(declared)} does not match iterator element type ${typeIdent(bindType)}`);
       }
     }
 
@@ -5398,7 +5349,7 @@ class Emitter {
     // identifier. When matched, each case body sees `<id>` narrowed to the
     // class whose discriminator literal equals the case label. Reuses the
     // ordinary scope.narrow path so identifier emit casts via `.data`.
-    let dunionTarget: { name: string; dunion: Extract<TopazType, { kind: "dunion" }> } | undefined;
+    let dunionTarget: { name: string; dunion: DunionTopazType } | undefined;
     const disc = stmt.discriminant;
     if (disc.kind === "prop_access" && !disc.optional && disc.receiver.kind === "ident") {
       const idName = disc.receiver.name;
@@ -5410,17 +5361,16 @@ class Emitter {
 
     let defaultClause: SwitchCase | undefined;
     for (let i = 0; i < clauses.length; i++) {
-      const c = clauses[i]!;
+      const c = clauses[i];
       if (c.test === undefined) {
         if (i !== clauses.length - 1) {
-          throw new CodegenError(c, "`default` must be the last clause of `switch`");
+          throw new CodegenError((c).pos, true, "`default` must be the last clause of `switch`");
         }
         defaultClause = c;
       }
     }
 
-    type Group = { conds: Expr[]; body: readonly Stmt[] };
-    const groups: Group[] = [];
+    const groups: SwitchGroup[] = [];
     let pending: Expr[] = [];
     for (const c of clauses) {
       if (c.test !== undefined) {
@@ -5442,11 +5392,8 @@ class Emitter {
       s.kind === "throw_stmt" ||
       s.kind === "continue_stmt";
     for (const g of groups) {
-      if (g.body.length > 0 && !isTerminator(g.body[g.body.length - 1]!)) {
-        throw new CodegenError(
-          g.body[g.body.length - 1]!,
-          "case body must end with `break` or `return` (implicit fall-through is unsupported)",
-        );
+      if (g.body.length > 0 && !isTerminator(g.body[g.body.length - 1])) {
+        throw new CodegenError((g.body[g.body.length - 1]).pos, true, "case body must end with `break` or `return` (implicit fall-through is unsupported)");
       }
     }
 
@@ -5455,7 +5402,7 @@ class Emitter {
     // under tryMakeDiscriminatedUnion's uniqueness check) or none falls back
     // to no narrowing. Multi-label fall-through groups only narrow if every
     // label points at the same class.
-    const groupNarrowClass: (string | undefined)[] = [];
+    const groupNarrowClass: Array<string | undefined> = [];
     if (dunionTarget) {
       const literalToClass = new Map<string, string>();
       for (const cname of dunionTarget.dunion.variants) {
@@ -5501,7 +5448,7 @@ class Emitter {
           : `${tmp} == ${rhs}`;
       let first = true;
       for (let gi = 0; gi < groups.length; gi++) {
-        const g = groups[gi]!;
+        const g = groups[gi];
         const conds = g.conds.map((c) => cmp(this.emitExpression(c))).join(" || ");
         const head = first ? "if" : "else if";
         if (g.body.length === 0) {
@@ -5552,31 +5499,28 @@ class Emitter {
     // nearest enclosing loop / switch (matching the old parent walk's nearest-
     // first semantics).
     if (this.loopCtx.length === 0) {
-      throw new CodegenError(stmt, "`continue` outside of a loop");
+      throw new CodegenError((stmt).pos, true, "`continue` outside of a loop");
     }
-    const top = this.loopCtx[this.loopCtx.length - 1]!;
+    const top = this.loopCtx[this.loopCtx.length - 1];
     if (top === "switch") {
-      throw new CodegenError(
-        stmt,
-        "`continue` inside `switch` is unsupported (switch lowers to do/while(0))",
-      );
+      throw new CodegenError((stmt).pos, true, "`continue` inside `switch` is unsupported (switch lowers to do/while(0))");
     }
   }
 
   private emitExpression(expr: Expr): string {
     if (expr.kind === "num_lit") {
       const t = expr.text;
-      return /[.eE]/.test(t) ? t : `${t}.0`;
+      return hasNumberDecimalMarker(t) ? t : `${t}.0`;
     }
     if (expr.kind === "bool_lit") return expr.value ? "true" : "false";
     if (expr.kind === "null_lit") {
-      unsupported(expr, "expression");
+      throw unsupported(expr, "expression");
     }
     if (expr.kind === "this_expr") {
       if (!this.currentClass) {
-        throw new CodegenError(expr, "`this` is only valid inside class methods or constructors");
+        throw new CodegenError((expr).pos, true, "`this` is only valid inside class methods or constructors");
       }
-      return TOPAZ_THIS;
+      return topazThis();
     }
     if (expr.kind === "str_lit") {
       return this.emitStringLiteralText(expr.value, expr);
@@ -5600,7 +5544,7 @@ class Emitter {
       }
       const b = local;
       if (!b) {
-        throw new CodegenError(expr, `unknown identifier '${expr.name}'`);
+        throw new CodegenError((expr).pos, true, `unknown identifier '${expr.name}'`);
       }
       // Phase 1.5-3c: when the binding's C representation is the scalar opt
       // struct (`topaz_opt_<scalar>`) but narrowing has stripped the
@@ -5662,10 +5606,7 @@ class Emitter {
       if (expr.name === "argv") {
         return `topaz_process_argv()`;
       }
-      throw new CodegenError(
-        expr,
-        `unsupported \`process.${expr.name}\` as a value (only \`process.argv\`; \`process.exit\` / \`process.stdout.write\` / \`process.stderr.write\` are call-only)`,
-      );
+      throw new CodegenError((expr).pos, true, `unsupported \`process.${expr.name}\` as a value (only \`process.argv\`; \`process.exit\` / \`process.stdout.write\` / \`process.stderr.write\` are call-only)`);
     }
     if (expr.kind === "prop_access") {
       const baseType = this.inferType(expr.receiver);
@@ -5696,15 +5637,9 @@ class Emitter {
           return `((${this.emitExpression(expr.receiver)})->${expr.name})`;
         }
         if (cls.methods.has(expr.name)) {
-          throw new CodegenError(
-            expr,
-            `method '${expr.name}' cannot be used as a value (call it instead)`,
-          );
+          throw new CodegenError((expr).pos, true, `method '${expr.name}' cannot be used as a value (call it instead)`);
         }
-        throw new CodegenError(
-          expr,
-          `class '${cls.name}' has no member '${expr.name}'`,
-        );
+        throw new CodegenError((expr).pos, true, `class '${cls.name}' has no member '${expr.name}'`);
       }
       if (isInterfaceType(baseType)) {
         const iface = this.interfaces.get(interfaceNameOf(baseType)!)!;
@@ -5716,28 +5651,19 @@ class Emitter {
           return `({ ${cTypeName(baseType)} ${tmp} = ${baseStr}; ${tmp}.vt->get_${fname}(${tmp}.data); })`;
         }
         if (iface.methods.has(fname)) {
-          throw new CodegenError(
-            expr,
-            `method '${fname}' cannot be used as a value (call it instead)`,
-          );
+          throw new CodegenError((expr).pos, true, `method '${fname}' cannot be used as a value (call it instead)`);
         }
-        throw new CodegenError(
-          expr,
-          `interface '${iface.name}' has no member '${fname}'`,
-        );
+        throw new CodegenError((expr).pos, true, `interface '${iface.name}' has no member '${fname}'`);
       }
-      throw new CodegenError(
-        expr,
-        `unsupported property access '.${expr.name}' on ${typeIdent(baseType)}`,
-      );
+      throw new CodegenError((expr).pos, true, `unsupported property access '.${expr.name}' on ${typeIdent(baseType)}`);
     }
     if (expr.kind === "elem_access") {
       const baseType = this.inferType(expr.receiver);
       const elem = arrayElem(baseType);
       if (!elem) {
-        throw new CodegenError(expr, `index access is only supported on Array (got ${typeIdent(baseType)})`);
+        throw new CodegenError((expr).pos, true, `index access is only supported on Array (got ${typeIdent(baseType)})`);
       }
-      this.expectType(expr.index, T_NUMBER);
+      this.expectType(expr.index, tNumber());
       const name = arrayShortName(baseType);
       return `topaz_array_${name}_at(${this.emitExpression(expr.receiver)}, ${this.emitExpression(expr.index)})`;
     }
@@ -5782,7 +5708,8 @@ class Emitter {
       // 0, set by the constructor to a per-class sentinel address; the check
       // dereferences the void* payload through that field.
       this.inferType(expr); // type-check
-      const cls = (expr.rhs as IdentExpr).name;
+      if (expr.rhs.kind !== "ident") throw unsupported(expr.rhs, "instanceof right-hand side");
+      const cls = expr.rhs.name;
       const id = this.tmpCounter++;
       const tmp = `__topaz_io_${id}`;
       const left = this.emitExpression(expr.lhs);
@@ -5807,7 +5734,7 @@ class Emitter {
       // assignment on a[i] is unsupported because we'd evaluate the index twice.
       if (expr.target.kind === "elem_access") {
         if (op !== "=") {
-          throw new CodegenError(expr, "compound assignment on array element is unsupported; use a[i] = ...");
+          throw new CodegenError((expr).pos, true, "compound assignment on array element is unsupported; use a[i] = ...");
         }
         const baseType = this.inferType(expr.target.receiver);
         const name = arrayShortName(baseType);
@@ -5826,10 +5753,7 @@ class Emitter {
         const baseT = this.inferType(expr.target.receiver);
         if (isInterfaceType(baseT)) {
           if (op !== "=") {
-            throw new CodegenError(
-              expr,
-              "compound assignment on interface field is unsupported; use iface.field = ...",
-            );
+            throw new CodegenError((expr).pos, true, "compound assignment on interface field is unsupported; use iface.field = ...");
           }
           const iname = interfaceNameOf(baseT)!;
           const iface = this.interfaces.get(iname)!;
@@ -5991,7 +5915,7 @@ class Emitter {
     if (expr.kind === "ternary_expr") {
       return this.emitConditional(expr, /* expected */ undefined);
     }
-    unsupported(expr, "expression");
+    throw unsupported(expr, "expression");
   }
 
   // Phase 1.5-6 prep #25: run `fn` with `n`'s narrowing installed on a fresh
@@ -5999,10 +5923,24 @@ class Emitter {
   // dance the `if` / `&&` / `||` handlers do, factored out so the ternary's
   // two branches can each be inferred / emitted under the polarity-correct
   // narrowing read off the condition.
-  private underNarrowing<T>(
+  private underNarrowingString(
     n: { name: string; type: TopazType } | undefined,
-    fn: () => T,
-  ): T {
+    fn: () => string,
+  ): string {
+    if (!n) return fn();
+    this.scope.push();
+    try {
+      this.scope.narrow(n.name, n.type);
+      return fn();
+    } finally {
+      this.scope.pop();
+    }
+  }
+
+  private underNarrowingType(
+    n: { name: string; type: TopazType } | undefined,
+    fn: () => TopazType,
+  ): TopazType {
     if (!n) return fn();
     this.scope.push();
     try {
@@ -6025,13 +5963,13 @@ class Emitter {
     expr: TernaryExpr,
     expected: TopazType | undefined,
   ): string {
-    this.expectType(expr.cond, T_BOOLEAN);
+    this.expectType(expr.cond, tBoolean());
     const nTrue = this.extractNarrowing(expr.cond, true);
     const nFalse = this.extractNarrowing(expr.cond, false);
     const cond = this.emitExpression(expr.cond);
     const target = expected ?? this.conditionalResultType(expr, nTrue, nFalse);
-    const a = this.underNarrowing(nTrue, () => this.emitWithExpected(expr.thenBranch, target));
-    const b = this.underNarrowing(nFalse, () => this.emitWithExpected(expr.elseBranch, target));
+    const a = this.underNarrowingString(nTrue, () => this.emitWithExpected(expr.thenBranch, target));
+    const b = this.underNarrowingString(nFalse, () => this.emitWithExpected(expr.elseBranch, target));
     return `(${cond} ? (${a}) : (${b}))`;
   }
 
@@ -6046,17 +5984,14 @@ class Emitter {
     nTrue: { name: string; type: TopazType } | undefined,
     nFalse: { name: string; type: TopazType } | undefined,
   ): TopazType {
-    const tt = this.underNarrowing(nTrue, () => this.inferType(expr.thenBranch));
-    const tf = this.underNarrowing(nFalse, () => this.inferType(expr.elseBranch));
+    const tt = this.underNarrowingType(nTrue, () => this.inferType(expr.thenBranch));
+    const tf = this.underNarrowingType(nFalse, () => this.inferType(expr.elseBranch));
     if (typeEq(tt, tf)) return tt;
     if (this.isAssignableTo(tf, tt)) return tt;
     if (this.isAssignableTo(tt, tf)) return tf;
-    if (tt.kind === "undefined") return makeUnion([tf, T_UNDEFINED]);
-    if (tf.kind === "undefined") return makeUnion([tt, T_UNDEFINED]);
-    throw new CodegenError(
-      expr,
-      `conditional (?:) branches have incompatible types: ${typeIdent(tt)} vs ${typeIdent(tf)} (annotate the target to pick one)`,
-    );
+    if (tt.kind === "undefined") return makeUnion([tf, tUndefined()]);
+    if (tf.kind === "undefined") return makeUnion([tt, tUndefined()]);
+    throw new CodegenError((expr).pos, true, `conditional (?:) branches have incompatible types: ${typeIdent(tt)} vs ${typeIdent(tf)} (annotate the target to pick one)`);
   }
 
   private emitArrayLiteral(
@@ -6071,10 +6006,7 @@ class Emitter {
     let arrType: TopazType;
     if (expr.elems.length === 0) {
       if (!expected || !isArrayType(expected)) {
-        throw new CodegenError(
-          expr,
-          "cannot infer element type of empty array literal; add an `Array<T>` annotation",
-        );
+        throw new CodegenError((expr).pos, true, "cannot infer element type of empty array literal; add an `Array<T>` annotation");
       }
       arrType = expected;
     } else if (expected && isArrayType(expected)) {
@@ -6084,15 +6016,12 @@ class Emitter {
       arrType = expected;
     } else {
       // Infer from the first element: spread -> source's elem, fixed -> its type.
-      const first = expr.elems[0]!;
+      const first = expr.elems[0];
       let elem: TopazType;
       if (first.kind === "spread") {
         const srcType = this.inferType(first.expr);
         if (!isArrayType(srcType)) {
-          throw new CodegenError(
-            first.expr,
-            `spread source in array literal must be an Array<T>, got ${typeIdent(srcType)}`,
-          );
+          throw new CodegenError((first.expr).pos, true, `spread source in array literal must be an Array<T>, got ${typeIdent(srcType)}`);
         }
         elem = arrayElem(srcType)!;
       } else {
@@ -6100,7 +6029,7 @@ class Emitter {
       }
       const arr = arrayOf(elem);
       if (!arr) {
-        throw new CodegenError(expr, `no Array monomorph for element type ${typeIdent(elem)}`);
+        throw new CodegenError((expr).pos, true, `no Array monomorph for element type ${typeIdent(elem)}`);
       }
       arrType = arr;
       this.recordArrayMonomorph(arrType);
@@ -6128,17 +6057,11 @@ class Emitter {
         if (e.kind !== "spread") continue;
         const srcType = this.inferType(e.expr);
         if (!isArrayType(srcType)) {
-          throw new CodegenError(
-            e.expr,
-            `spread source in array literal must be an Array<T>, got ${typeIdent(srcType)}`,
-          );
+          throw new CodegenError((e.expr).pos, true, `spread source in array literal must be an Array<T>, got ${typeIdent(srcType)}`);
         }
         const srcElem = arrayElem(srcType)!;
         if (!typeEq(srcElem, elemType)) {
-          throw new CodegenError(
-            e.expr,
-            `spread element type ${typeIdent(srcElem)} does not match destination element type ${typeIdent(elemType)}`,
-          );
+          throw new CodegenError((e.expr).pos, true, `spread element type ${typeIdent(srcElem)} does not match destination element type ${typeIdent(elemType)}`);
         }
         const spId = this.tmpCounter++;
         const spTmp = `__topaz_sp_${spId}`;
@@ -6151,7 +6074,7 @@ class Emitter {
       let spIdx = 0;
       for (const e of expr.elems) {
         if (e.kind === "spread") {
-          const spTmp = spreadTmps[spIdx++]!;
+          const spTmp = spreadTmps[spIdx++];
           const iterId = this.tmpCounter++;
           const iVar = `__topaz_si_${iterId}`;
           parts.push(
@@ -6170,51 +6093,39 @@ class Emitter {
     expected: TopazType | undefined,
   ): string {
     if (expr.callee.kind !== "ident") {
-      throw new CodegenError(expr, "only `new Map<K, V>()`, `new Set<T>()`, and class instantiation are supported");
+      throw new CodegenError((expr).pos, true, "only `new Map<K, V>()`, `new Set<T>()`, and class instantiation are supported");
     }
     // Phase 1.5-3.5h-spread: same positional-arguments invariant as emitCall.
     for (const a of expr.args) {
       if (a.kind === "spread_expr") {
-        throw new CodegenError(
-          a,
-          "spread in `new` arguments is unsupported",
-        );
+        throw new CodegenError((a).pos, true, "spread in `new` arguments is unsupported");
       }
     }
     const name = expr.callee.name;
     if (name === "Array") {
-      throw new CodegenError(
-        expr,
-        "use array literal syntax (`[...]` or `[]`) instead of `new Array()`",
-      );
+      throw new CodegenError((expr).pos, true, "use array literal syntax (`[...]` or `[]`) instead of `new Array()`");
     }
     if ((name === "Map" || name === "Set") && expr.args.length > 0) {
-      throw new CodegenError(
-        expr,
-        `${name}() constructor arguments are unsupported (initialize via .set/.add)`,
-      );
+      throw new CodegenError((expr).pos, true, `${name}() constructor arguments are unsupported (initialize via .set/.add)`);
     }
     if (name === "Map") {
       let mapType: TopazType;
       if (expr.typeArgs.length === 2) {
-        const k = this.typeFromAnnotation(expr.typeArgs[0]!, expr, g_currentModule!);
-        const v = this.typeFromAnnotation(expr.typeArgs[1]!, expr, g_currentModule!);
+        const k = this.typeFromAnnotation(expr.typeArgs[0], expr, this.currentTypeModule!);
+        const v = this.typeFromAnnotation(expr.typeArgs[1], expr, this.currentTypeModule!);
         const t = mapOf(k, v);
         if (!t) {
-          throw new CodegenError(expr, `no Map monomorph for key=${typeIdent(k)}, value=${typeIdent(v)}`);
+          throw new CodegenError((expr).pos, true, `no Map monomorph for key=${typeIdent(k)}, value=${typeIdent(v)}`);
         }
         if (expected && !typeEq(expected, t)) {
-          throw new CodegenError(expr, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(t)}`);
+          throw new CodegenError((expr).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(t)}`);
         }
         mapType = t;
       } else if (expr.typeArgs.length !== 0) {
-        throw new CodegenError(expr, "Map<K, V> requires exactly two type arguments");
+        throw new CodegenError((expr).pos, true, "Map<K, V> requires exactly two type arguments");
       } else {
         if (!expected || !isMapType(expected)) {
-          throw new CodegenError(
-            expr,
-            "cannot infer Map type arguments; write `new Map<K, V>()` or annotate the binding",
-          );
+          throw new CodegenError((expr).pos, true, "cannot infer Map type arguments; write `new Map<K, V>()` or annotate the binding");
         }
         mapType = expected;
       }
@@ -6224,23 +6135,20 @@ class Emitter {
     if (name === "Set") {
       let setType: TopazType;
       if (expr.typeArgs.length === 1) {
-        const elem = this.typeFromAnnotation(expr.typeArgs[0]!, expr, g_currentModule!);
+        const elem = this.typeFromAnnotation(expr.typeArgs[0], expr, this.currentTypeModule!);
         const t = setOf(elem);
         if (!t) {
-          throw new CodegenError(expr, `no Set monomorph for element type ${typeIdent(elem)}`);
+          throw new CodegenError((expr).pos, true, `no Set monomorph for element type ${typeIdent(elem)}`);
         }
         if (expected && !typeEq(expected, t)) {
-          throw new CodegenError(expr, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(t)}`);
+          throw new CodegenError((expr).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(t)}`);
         }
         setType = t;
       } else if (expr.typeArgs.length !== 0) {
-        throw new CodegenError(expr, "Set<T> requires exactly one type argument");
+        throw new CodegenError((expr).pos, true, "Set<T> requires exactly one type argument");
       } else {
         if (!expected || !isSetType(expected)) {
-          throw new CodegenError(
-            expr,
-            "cannot infer Set type argument; write `new Set<T>()` or annotate the binding",
-          );
+          throw new CodegenError((expr).pos, true, "cannot infer Set type argument; write `new Set<T>()` or annotate the binding");
         }
         setType = expected;
       }
@@ -6248,17 +6156,17 @@ class Emitter {
       return `topaz_set_${setShortName(setType)}_new()`;
     }
     if (this.interfaces.has(name)) {
-      throw new CodegenError(expr, `cannot \`new\` an interface '${name}'; instantiate an implementing class instead`);
+      throw new CodegenError((expr).pos, true, `cannot \`new\` an interface '${name}'; instantiate an implementing class instead`);
     }
     // Phase 1.4c-3: `new Box<number>()` mangles to the substituted class
     // name and dispatches through the same path as concrete classes.
     let className = name;
     if (this.genericClasses.has(name)) {
-      const t = this.instantiateGenericClass(name, expr.typeArgs, expr, g_currentModule!);
+      const t = this.instantiateGenericClass(name, expr.typeArgs, expr, this.currentTypeModule!);
       className = classNameOf(t)!;
     } else if (expr.typeArgs.length > 0) {
       if (this.classes.has(name)) {
-        throw new CodegenError(expr, `class '${name}' takes no type arguments`);
+        throw new CodegenError((expr).pos, true, `class '${name}' takes no type arguments`);
       }
     }
     if (this.classes.has(className)) {
@@ -6269,13 +6177,13 @@ class Emitter {
       // surrounding emitWithExpected); here we only need to confirm the new
       // expression isn't being asked to produce a different concrete type.
       if (expected && !typeEq(expected, t) && !this.isAssignableTo(t, expected)) {
-        throw new CodegenError(expr, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(t)}`);
+        throw new CodegenError((expr).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(t)}`);
       }
       if (!cls.ctor) {
         // Reachable only when a class has no fields (we require a ctor when
         // fields exist), so this is a structurally empty class.
         if (args.length !== 0) {
-          throw new CodegenError(expr, `${cls.name}() takes no arguments`);
+          throw new CodegenError((expr).pos, true, `${cls.name}() takes no arguments`);
         }
         return `topaz_class_${className}_new()`;
       }
@@ -6283,7 +6191,7 @@ class Emitter {
       const argStr = this.emitCallArgs(args, params, `${cls.name}()`, expr).join(", ");
       return `topaz_class_${className}_new(${argStr})`;
     }
-    throw new CodegenError(expr, `\`new ${name}\` is unsupported`);
+    throw new CodegenError((expr).pos, true, `\`new ${name}\` is unsupported`);
   }
 
   // Phase 1.5-6e-2: core string-literal encoder. Takes the cooked JS string and
@@ -6295,10 +6203,7 @@ class Emitter {
     for (let i = 0; i < cooked.length; i++) {
       const c = cooked.charCodeAt(i);
       if (c >= 0x80) {
-        throw new CodegenError(
-          anchor,
-          "non-ASCII characters in string literals are unsupported (UTF-16 length divergence)",
-        );
+        throw new CodegenError((anchor).pos, true, "non-ASCII characters in string literals are unsupported (UTF-16 length divergence)");
       }
       if (c === 0x22) escaped += '\\"';
       else if (c === 0x5c) escaped += "\\\\";
@@ -6334,15 +6239,12 @@ class Emitter {
       if (t.kind === "boolean") return `topaz_boolean_to_string(${inner})`;
       // inferType's TemplateLit branch already vets each span; this arm is
       // defensive in case stringify gets reused later.
-      throw new CodegenError(
-        sub,
-        `template literal substitution must be number / boolean / string, got ${typeIdent(t)}`,
-      );
+      throw new CodegenError((sub).pos, true, `template literal substitution must be number / boolean / string, got ${typeIdent(t)}`);
     };
 
-    let acc: string | null = null;
+    let acc: string | undefined = undefined;
     const append = (piece: string) => {
-      acc = acc === null ? piece : `topaz_string_concat(${acc}, ${piece})`;
+      acc = acc === undefined ? piece : `topaz_string_concat(${acc}, ${piece})`;
     };
 
     if (expr.head !== "") append(this.emitStringLiteralText(expr.head, expr));
@@ -6353,7 +6255,7 @@ class Emitter {
     // All-empty template (`${a}` with empty head + empty tail) still needs to
     // yield a `topaz_string` value; fall back to the first substitution which
     // is already stringified.
-    if (acc === null) {
+    if (acc === undefined) {
       // Unreachable: templateSpans is non-empty for TemplateExpression and
       // we've already appended at least one stringified span above. Defensive
       // return keeps the type signature honest.
@@ -6369,7 +6271,7 @@ class Emitter {
       case "!": return "!";
       case "++": return "++";
       case "--": return "--";
-      default: unsupported(expr, "prefix unary operator");
+      default: throw unsupported(expr, "prefix unary operator");
     }
   }
 
@@ -6377,7 +6279,7 @@ class Emitter {
     switch (expr.op) {
       case "++": return "++";
       case "--": return "--";
-      default: unsupported(expr, "postfix unary operator");
+      default: throw unsupported(expr, "postfix unary operator");
     }
   }
 
@@ -6393,7 +6295,7 @@ class Emitter {
       case "/=": return "/=";
       case "%=": return "%=";
       default:
-        unsupported(expr, "assignment operator");
+        throw unsupported(expr, "assignment operator");
     }
   }
 
@@ -6414,9 +6316,9 @@ class Emitter {
       case "||": return "||";
       case "==":
       case "!=":
-        throw new CodegenError(expr, "loose equality (== / !=) is unsupported; use === / !==");
+        throw new CodegenError((expr).pos, true, "loose equality (== / !=) is unsupported; use === / !==");
       default:
-        unsupported(expr, "binary operator");
+        throw unsupported(expr, "binary operator");
     }
   }
 
@@ -6430,20 +6332,14 @@ class Emitter {
       return this.emitOptionalMethodCall(expr, callee);
     }
     if (expr.optional) {
-      throw new CodegenError(
-        expr,
-        "optional call `f?.()` is unsupported (only `a?.b`, `a?.b()`, and `a?.[i]` are supported)",
-      );
+      throw new CodegenError((expr).pos, true, "optional call `f?.()` is unsupported (only `a?.b`, `a?.b()`, and `a?.[i]` are supported)");
     }
     // Phase 1.5-3.5h-spread: spread in call arguments is rejected up-front so
     // every downstream callee can iterate `expr.args` positionally. Spread in
     // array literals is supported separately by emitArrayLiteral.
     for (const a of expr.args) {
       if (a.kind === "spread_expr") {
-        throw new CodegenError(
-          a,
-          "spread in call arguments is unsupported (rewrite as a loop, e.g. `for (const x of xs) f(x)`)",
-        );
+        throw new CodegenError((a).pos, true, "spread in call arguments is unsupported (rewrite as a loop, e.g. `for (const x of xs) f(x)`)");
       }
     }
 
@@ -6457,24 +6353,18 @@ class Emitter {
     ) {
       const method = callee.name;
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, `console.${method} expects exactly one argument`);
+        throw new CodegenError((expr).pos, true, `console.${method} expects exactly one argument`);
       }
-      const arg = expr.args[0]!;
+      const arg = expr.args[0];
       const t = this.inferType(arg);
       if (t.kind === "undefined" || t.kind === "union") {
-        throw new CodegenError(
-          arg,
-          `console.${method} on ${typeIdent(t)} is unsupported (narrow it with \`if (x !== undefined)\` first)`,
-        );
+        throw new CodegenError((arg).pos, true, `console.${method} on ${typeIdent(t)} is unsupported (narrow it with \`if (x !== undefined)\` first)`);
       }
       if (t.kind === "unknown") {
-        throw new CodegenError(
-          arg,
-          `console.${method} on \`unknown\` is unsupported (narrow it with \`if (x instanceof ClassName)\` first)`,
-        );
+        throw new CodegenError((arg).pos, true, `console.${method} on \`unknown\` is unsupported (narrow it with \`if (x instanceof ClassName)\` first)`);
       }
       if (isReferenceType(t) || isInterfaceType(t)) {
-        throw new CodegenError(arg, `console.${method} on ${typeIdent(t)} is unsupported`);
+        throw new CodegenError((arg).pos, true, `console.${method} on ${typeIdent(t)} is unsupported`);
       }
       const family = method === "log" ? "log" : "error";
       const fn =
@@ -6542,7 +6432,7 @@ class Emitter {
       if (isInterfaceType(baseType)) {
         return this.emitInterfaceMethodCall(expr, callee, baseType);
       }
-      throw new CodegenError(callee, `unsupported method '.${callee.name}' on ${typeIdent(baseType)}`);
+      throw new CodegenError((callee).pos, true, `unsupported method '.${callee.name}' on ${typeIdent(baseType)}`);
     }
 
     if (callee.kind === "ident") {
@@ -6634,7 +6524,7 @@ class Emitter {
       if (calleeType.kind === "fn") {
         return this.emitFnValueCall(expr, callee, calleeType);
       }
-      throw new CodegenError(callee, `unknown function '${callee.name}'`);
+      throw new CodegenError((callee).pos, true, `unknown function '${callee.name}'`);
     }
 
     // Phase 1.5-3.5e: any other expression that types as a fn value (e.g.
@@ -6646,7 +6536,7 @@ class Emitter {
       return this.emitFnValueCall(expr, callee, calleeType);
     }
 
-    unsupported(callee, "call target");
+    throw unsupported(callee, "call target");
   }
 
   // Phase 1.5-3.5e: lower a call `f(args)` where `f` types as a fn fat
@@ -6657,15 +6547,12 @@ class Emitter {
     callee: Expr,
     fnType: TopazType,
   ): string {
-    if (fnType.kind !== "fn") throw new Error("emitFnValueCall: not fn");
+    if (fnType.kind !== "fn") throw new CodegenError(0, false, "emitFnValueCall: not fn");
     if (expr.args.length !== fnType.params.length) {
-      throw new CodegenError(
-        expr,
-        `fn value expects ${fnType.params.length} argument(s), got ${expr.args.length}`,
-      );
+      throw new CodegenError((expr).pos, true, `fn value expects ${fnType.params.length} argument(s), got ${expr.args.length}`);
     }
     const args = expr.args
-      .map((a, i) => this.emitWithExpected(a, fnType.params[i]!.type))
+      .map((a, i) => this.emitWithExpected(a, fnType.params[i].type))
       .join(", ");
     const tmp = `__topaz_fc_${this.tmpCounter++}`;
     const calleeStr = this.emitExpression(callee);
@@ -6688,7 +6575,7 @@ class Emitter {
   ): string {
     for (const a of expr.args) {
       if (a.kind === "spread_expr") {
-        throw new CodegenError(a, "spread in call arguments is unsupported");
+        throw new CodegenError((a).pos, true, "spread in call arguments is unsupported");
       }
     }
     const expectedFn: TopazType = {
@@ -6701,10 +6588,10 @@ class Emitter {
       returnType: expected,
     };
     const fnType = this.inferArrowType(arrow, expectedFn);
-    if (fnType.kind !== "fn") throw new Error("emitContextualIIFE: not fn");
+    if (fnType.kind !== "fn") throw new CodegenError(0, false, "emitContextualIIFE: not fn");
     const arrowStr = this.emitArrowFunction(arrow, expectedFn);
     const args = expr.args
-      .map((a, i) => this.emitWithExpected(a, fnType.params[i]!.type))
+      .map((a, i) => this.emitWithExpected(a, fnType.params[i].type))
       .join(", ");
     const tmp = `__topaz_fc_${this.tmpCounter++}`;
     const fnTypeName = typeIdent(fnType);
@@ -6723,21 +6610,21 @@ class Emitter {
     const base = this.emitExpression(callee.receiver);
     if (method === "push") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Array.push expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Array.push expects exactly one argument");
       }
-      return `topaz_array_${name}_push(${base}, ${this.emitWithExpected(expr.args[0]!, elem)})`;
+      return `topaz_array_${name}_push(${base}, ${this.emitWithExpected(expr.args[0], elem)})`;
     }
     if (method === "pop") {
       if (expr.args.length !== 0) {
-        throw new CodegenError(expr, "Array.pop expects no arguments");
+        throw new CodegenError((expr).pos, true, "Array.pop expects no arguments");
       }
       return `topaz_array_${name}_pop(${base})`;
     }
     if (method === "map") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Array.map expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Array.map expects exactly one argument");
       }
-      const cb = expr.args[0]!;
+      const cb = expr.args[0];
       const fnType = this.inferCallbackFn(cb, [elem], "Array.map");
       const u = fnType.returnType;
       // The result Array<U> reuses the same monomorph machinery as any other
@@ -6745,14 +6632,11 @@ class Emitter {
       // fn return type is now accepted (Array<fn> uses the post-fn-typedef
       // slot — see recordArrayMonomorph for fn-elem routing).
       if (u.kind === "undefined" || (u.kind === "union" && containsUndefined(u))) {
-        throw new CodegenError(
-          cb,
-          `Array.map callback returning ${typeIdent(u)} is unsupported (no Array<T | undefined> monomorph)`,
-        );
+        throw new CodegenError((cb).pos, true, `Array.map callback returning ${typeIdent(u)} is unsupported (no Array<T | undefined> monomorph)`);
       }
       const result = arrayOf(u);
       if (!result) {
-        throw new CodegenError(expr, `Array.map: cannot form Array<${typeIdent(u)}> result`);
+        throw new CodegenError((expr).pos, true, `Array.map: cannot form Array<${typeIdent(u)}> result`);
       }
       this.recordArrayMonomorph(result);
       this.recordFnMonomorph(fnType);
@@ -6779,7 +6663,7 @@ class Emitter {
     }
     if (method === "slice") {
       if (expr.args.length > 2) {
-        throw new CodegenError(expr, "Array.slice expects at most two arguments");
+        throw new CodegenError((expr).pos, true, "Array.slice expects at most two arguments");
       }
       // Type-check each present argument as `number` up-front so the error
       // surfaces here rather than as a cryptic C compile error inside the
@@ -6787,17 +6671,14 @@ class Emitter {
       for (const arg of expr.args) {
         const at = this.inferType(arg);
         if (at.kind !== "number") {
-          throw new CodegenError(
-            arg,
-            `Array.slice argument must be number, got ${typeIdent(at)}`,
-          );
+          throw new CodegenError((arg).pos, true, `Array.slice argument must be number, got ${typeIdent(at)}`);
         }
       }
       const startExpr = expr.args.length >= 1
-        ? `(double)(${this.emitWithExpected(expr.args[0]!, T_NUMBER)})`
+        ? `(double)(${this.emitWithExpected(expr.args[0], tNumber())})`
         : "(double)NAN";
       const endExpr = expr.args.length >= 2
-        ? `(double)(${this.emitWithExpected(expr.args[1]!, T_NUMBER)})`
+        ? `(double)(${this.emitWithExpected(expr.args[1], tNumber())})`
         : "(double)NAN";
       const id = this.tmpCounter++;
       const srcVar = `__topaz_slice_src_${id}`;
@@ -6826,17 +6707,17 @@ class Emitter {
     }
     if (method === "includes") {
       if (expr.args.length === 0) {
-        throw new CodegenError(expr, "Array.includes expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Array.includes expects exactly one argument");
       }
       if (expr.args.length > 1) {
         // Second `fromIndex` argument is unsupported (would need to negative-
         // index normalize via topaz_slice_normalize, which is not yet wired
         // up — defer to 1.5-3.5f-slice).
-        throw new CodegenError(expr, "Array.includes `fromIndex` argument is unsupported");
+        throw new CodegenError((expr).pos, true, "Array.includes `fromIndex` argument is unsupported");
       }
       // `target` must match elem exactly. emitWithExpected handles class -> iface
       // coercion automatically when elem is an interface.
-      const tStr = this.emitWithExpected(expr.args[0]!, elem);
+      const tStr = this.emitWithExpected(expr.args[0], elem);
       const id = this.tmpCounter++;
       const srcVar = `__topaz_inc_src_${id}`;
       const tVar = `__topaz_inc_t_${id}`;
@@ -6861,10 +6742,7 @@ class Emitter {
       } else if (isInterfaceType(elem)) {
         eqExpr = `((${lhs}).data) == ((${tVar}).data)`;
       } else {
-        throw new CodegenError(
-          expr,
-          `Array.includes is unsupported for element type ${typeIdent(elem)}`,
-        );
+        throw new CodegenError((expr).pos, true, `Array.includes is unsupported for element type ${typeIdent(elem)}`);
       }
       return (
         `({ ${srcTy} ${srcVar} = ${base}; ` +
@@ -6877,17 +6755,14 @@ class Emitter {
     }
     if (method === "filter") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Array.filter expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Array.filter expects exactly one argument");
       }
-      const cb = expr.args[0]!;
+      const cb = expr.args[0];
       const fnType = this.inferCallbackFn(cb, [elem], "Array.filter");
       // Strict boolean — JS truthy/falsy coercion is not adopted (consistent
       // with `if` / `while` condition strictness).
       if (fnType.returnType.kind !== "boolean") {
-        throw new CodegenError(
-          cb,
-          `Array.filter callback must return boolean, got ${typeIdent(fnType.returnType)}`,
-        );
+        throw new CodegenError((cb).pos, true, `Array.filter callback must return boolean, got ${typeIdent(fnType.returnType)}`);
       }
       this.recordFnMonomorph(fnType);
       const cbStr = this.emitWithExpected(cb, fnType);
@@ -6912,29 +6787,23 @@ class Emitter {
     }
     if (method === "join") {
       if (expr.args.length > 1) {
-        throw new CodegenError(expr, "Array.join expects at most one argument");
+        throw new CodegenError((expr).pos, true, "Array.join expects at most one argument");
       }
       // Elem type is restricted to scalar 3 (number / boolean / string).
       // class / iface / nested container / fn / optional / union: format
       // policy is undefined, reject up-front (user can `.map(x => ...)` to
       // a string array first).
       if (elem.kind !== "number" && elem.kind !== "boolean" && elem.kind !== "string") {
-        throw new CodegenError(
-          expr,
-          `Array.join is unsupported for element type ${typeIdent(elem)}; only scalar (number / boolean / string) elements are supported`,
-        );
+        throw new CodegenError((expr).pos, true, `Array.join is unsupported for element type ${typeIdent(elem)}; only scalar (number / boolean / string) elements are supported`);
       }
       // Separator must be `string`. Missing → default ",".
       let sepStr: string;
       if (expr.args.length === 1) {
-        const sepType = this.inferType(expr.args[0]!);
+        const sepType = this.inferType(expr.args[0]);
         if (sepType.kind !== "string") {
-          throw new CodegenError(
-            expr.args[0]!,
-            `Array.join separator must be string, got ${typeIdent(sepType)}`,
-          );
+          throw new CodegenError((expr.args[0]).pos, true, `Array.join separator must be string, got ${typeIdent(sepType)}`);
         }
-        sepStr = this.emitWithExpected(expr.args[0]!, T_STRING);
+        sepStr = this.emitWithExpected(expr.args[0], tString());
       } else {
         // `","` static literal as a `topaz_string` compound literal.
         sepStr = `((topaz_string){ ",", 1 })`;
@@ -6942,7 +6811,7 @@ class Emitter {
       this.recordArrayJoinMonomorph(baseType);
       return `topaz_array_${name}_join(${base}, ${sepStr})`;
     }
-    throw new CodegenError(callee, `unsupported method '.${method}' on ${typeIdent(baseType)}`);
+    throw new CodegenError((callee).pos, true, `unsupported method '.${method}' on ${typeIdent(baseType)}`);
   }
 
   // Phase 1.5-6 prep #10/#6f: String.prototype.charCodeAt / .slice /
@@ -6957,54 +6826,45 @@ class Emitter {
     const base = this.emitExpression(callee.receiver);
     if (method === "charCodeAt") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "String.charCodeAt expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "String.charCodeAt expects exactly one argument");
       }
-      const argType = this.inferType(expr.args[0]!);
+      const argType = this.inferType(expr.args[0]);
       if (argType.kind !== "number") {
-        throw new CodegenError(
-          expr.args[0]!,
-          `String.charCodeAt argument must be number, got ${typeIdent(argType)}`,
-        );
+        throw new CodegenError((expr.args[0]).pos, true, `String.charCodeAt argument must be number, got ${typeIdent(argType)}`);
       }
-      const idx = this.emitWithExpected(expr.args[0]!, T_NUMBER);
+      const idx = this.emitWithExpected(expr.args[0], tNumber());
       return `topaz_string_char_code_at(${base}, ${idx})`;
     }
     if (method === "slice") {
       if (expr.args.length > 2) {
-        throw new CodegenError(expr, "String.slice expects at most two arguments");
+        throw new CodegenError((expr).pos, true, "String.slice expects at most two arguments");
       }
       for (const arg of expr.args) {
         const at = this.inferType(arg);
         if (at.kind !== "number") {
-          throw new CodegenError(
-            arg,
-            `String.slice argument must be number, got ${typeIdent(at)}`,
-          );
+          throw new CodegenError((arg).pos, true, `String.slice argument must be number, got ${typeIdent(at)}`);
         }
       }
       const startExpr = expr.args.length >= 1
-        ? `(double)(${this.emitWithExpected(expr.args[0]!, T_NUMBER)})`
+        ? `(double)(${this.emitWithExpected(expr.args[0], tNumber())})`
         : "(double)NAN";
       const endExpr = expr.args.length >= 2
-        ? `(double)(${this.emitWithExpected(expr.args[1]!, T_NUMBER)})`
+        ? `(double)(${this.emitWithExpected(expr.args[1], tNumber())})`
         : "(double)NAN";
       return `topaz_string_slice(${base}, ${startExpr}, ${endExpr})`;
     }
     if (method === "startsWith" || method === "endsWith") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, `String.${method} expects exactly one argument`);
+        throw new CodegenError((expr).pos, true, `String.${method} expects exactly one argument`);
       }
-      const argType = this.inferType(expr.args[0]!);
+      const argType = this.inferType(expr.args[0]);
       if (argType.kind !== "string") {
-        throw new CodegenError(
-          expr.args[0]!,
-          `String.${method} argument must be string, got ${typeIdent(argType)}`,
-        );
+        throw new CodegenError((expr.args[0]).pos, true, `String.${method} argument must be string, got ${typeIdent(argType)}`);
       }
-      const search = this.emitWithExpected(expr.args[0]!, T_STRING);
+      const search = this.emitWithExpected(expr.args[0], tString());
       return `topaz_string_${method === "startsWith" ? "starts_with" : "ends_with"}(${base}, ${search})`;
     }
-    throw new CodegenError(callee, `unsupported method '.${method}' on topaz_string`);
+    throw new CodegenError((callee).pos, true, `unsupported method '.${method}' on topaz_string`);
   }
 
   // Phase 1.5-6 prep #12: only `String.fromCharCode(n)` is supported; we
@@ -7016,22 +6876,16 @@ class Emitter {
   ): string {
     const method = callee.name;
     if (method !== "fromCharCode") {
-      throw new CodegenError(
-        callee,
-        `unsupported static method 'String.${method}' (only 'String.fromCharCode' is supported)`,
-      );
+      throw new CodegenError((callee).pos, true, `unsupported static method 'String.${method}' (only 'String.fromCharCode' is supported)`);
     }
     if (expr.args.length !== 1) {
-      throw new CodegenError(expr, "String.fromCharCode expects exactly one argument");
+      throw new CodegenError((expr).pos, true, "String.fromCharCode expects exactly one argument");
     }
-    const argType = this.inferType(expr.args[0]!);
+    const argType = this.inferType(expr.args[0]);
     if (argType.kind !== "number") {
-      throw new CodegenError(
-        expr.args[0]!,
-        `String.fromCharCode argument must be number, got ${typeIdent(argType)}`,
-      );
+      throw new CodegenError((expr.args[0]).pos, true, `String.fromCharCode argument must be number, got ${typeIdent(argType)}`);
     }
-    const code = this.emitWithExpected(expr.args[0]!, T_NUMBER);
+    const code = this.emitWithExpected(expr.args[0], tNumber());
     return `topaz_string_from_char_code(${code})`;
   }
 
@@ -7041,22 +6895,16 @@ class Emitter {
   ): TopazType {
     const method = callee.name;
     if (method !== "fromCharCode") {
-      throw new CodegenError(
-        callee,
-        `unsupported static method 'String.${method}' (only 'String.fromCharCode' is supported)`,
-      );
+      throw new CodegenError((callee).pos, true, `unsupported static method 'String.${method}' (only 'String.fromCharCode' is supported)`);
     }
     if (expr.args.length !== 1) {
-      throw new CodegenError(expr, "String.fromCharCode expects exactly one argument");
+      throw new CodegenError((expr).pos, true, "String.fromCharCode expects exactly one argument");
     }
-    const argType = this.inferType(expr.args[0]!);
+    const argType = this.inferType(expr.args[0]);
     if (argType.kind !== "number") {
-      throw new CodegenError(
-        expr.args[0]!,
-        `String.fromCharCode argument must be number, got ${typeIdent(argType)}`,
-      );
+      throw new CodegenError((expr.args[0]).pos, true, `String.fromCharCode argument must be number, got ${typeIdent(argType)}`);
     }
-    return T_STRING;
+    return tString();
   }
 
   // Phase 1.5-6 prep #13: `readFileSync(path, "utf8")` の引数検査。
@@ -7065,38 +6913,26 @@ class Emitter {
   // string 経路に乗ることを防ぐ)。
   private checkNodeFsReadFileSyncArgs(expr: CallExpr): void {
     if (expr.args.length !== 2) {
-      throw new CodegenError(
-        expr,
-        "readFileSync expects exactly two arguments: (path: string, encoding: \"utf8\")",
-      );
+      throw new CodegenError((expr).pos, true, "readFileSync expects exactly two arguments: (path: string, encoding: \"utf8\")");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `readFileSync path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `readFileSync path argument must be string, got ${typeIdent(pathType)}`);
     }
-    const encArg = expr.args[1]!;
+    const encArg = expr.args[1];
     const enc = stringLitText(encArg);
     if (enc === undefined) {
-      throw new CodegenError(
-        encArg,
-        "readFileSync encoding argument must be the string literal \"utf8\"",
-      );
+      throw new CodegenError((encArg).pos, true, "readFileSync encoding argument must be the string literal \"utf8\"");
     }
     if (enc !== "utf8") {
-      throw new CodegenError(
-        encArg,
-        `readFileSync encoding argument must be "utf8" (got "${enc}")`,
-      );
+      throw new CodegenError((encArg).pos, true, `readFileSync encoding argument must be "utf8" (got "${enc}")`);
     }
   }
 
   private emitNodeFsReadFileSync(expr: CallExpr): string {
     this.checkNodeFsReadFileSyncArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
     return `topaz_fs_read_text_file(${path})`;
   }
 
@@ -7104,24 +6940,18 @@ class Emitter {
   // のみ (Node の options 第 2 引数は未対応)。emit/infer 両経路で同じ reject。
   private checkNodeFsExistsSyncArgs(expr: CallExpr): void {
     if (expr.args.length !== 1) {
-      throw new CodegenError(
-        expr,
-        "existsSync expects exactly one argument: (path: string)",
-      );
+      throw new CodegenError((expr).pos, true, "existsSync expects exactly one argument: (path: string)");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `existsSync path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `existsSync path argument must be string, got ${typeIdent(pathType)}`);
     }
   }
 
   private emitNodeFsExistsSync(expr: CallExpr): string {
     this.checkNodeFsExistsSyncArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
     return `topaz_fs_exists(${path})`;
   }
 
@@ -7130,33 +6960,24 @@ class Emitter {
   // 必須・string のみ。emit/infer 両経路で同じ reject。
   private checkNodeFsWriteFileSyncArgs(expr: CallExpr): void {
     if (expr.args.length !== 2) {
-      throw new CodegenError(
-        expr,
-        "writeFileSync expects exactly two arguments: (path: string, content: string)",
-      );
+      throw new CodegenError((expr).pos, true, "writeFileSync expects exactly two arguments: (path: string, content: string)");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `writeFileSync path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `writeFileSync path argument must be string, got ${typeIdent(pathType)}`);
     }
-    const contentArg = expr.args[1]!;
+    const contentArg = expr.args[1];
     const contentType = this.inferType(contentArg);
     if (contentType.kind !== "string") {
-      throw new CodegenError(
-        contentArg,
-        `writeFileSync content argument must be string, got ${typeIdent(contentType)}`,
-      );
+      throw new CodegenError((contentArg).pos, true, `writeFileSync content argument must be string, got ${typeIdent(contentType)}`);
     }
   }
 
   private emitNodeFsWriteFileSync(expr: CallExpr): string {
     this.checkNodeFsWriteFileSyncArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
-    const content = this.emitWithExpected(expr.args[1]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
+    const content = this.emitWithExpected(expr.args[1], tString());
     return `topaz_fs_write_text_file(${path}, ${content})`;
   }
 
@@ -7168,50 +6989,32 @@ class Emitter {
   // 固定する)。emit/infer 両経路で同じ reject。
   private checkNodeFsMkdirSyncArgs(expr: CallExpr): void {
     if (expr.args.length !== 2) {
-      throw new CodegenError(
-        expr,
-        "mkdirSync expects exactly two arguments: (path: string, { recursive: true })",
-      );
+      throw new CodegenError((expr).pos, true, "mkdirSync expects exactly two arguments: (path: string, { recursive: true })");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `mkdirSync path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `mkdirSync path argument must be string, got ${typeIdent(pathType)}`);
     }
-    const optsArg = expr.args[1]!;
+    const optsArg = expr.args[1];
     if (optsArg.kind !== "object_lit") {
-      throw new CodegenError(
-        optsArg,
-        "mkdirSync options argument must be the literal { recursive: true }",
-      );
+      throw new CodegenError((optsArg).pos, true, "mkdirSync options argument must be the literal { recursive: true }");
     }
     if (optsArg.props.length !== 1) {
-      throw new CodegenError(
-        optsArg,
-        "mkdirSync options literal must contain exactly one property: { recursive: true }",
-      );
+      throw new CodegenError((optsArg).pos, true, "mkdirSync options literal must contain exactly one property: { recursive: true }");
     }
-    const prop = optsArg.props[0]!;
+    const prop = optsArg.props[0];
     if (prop.kind !== "prop_kv" || prop.name !== "recursive") {
-      throw new CodegenError(
-        prop,
-        "mkdirSync options property must be `recursive: true`",
-      );
+      throw new CodegenError((prop).pos, true, "mkdirSync options property must be `recursive: true`");
     }
     if (prop.value.kind !== "bool_lit" || prop.value.value !== true) {
-      throw new CodegenError(
-        prop.value,
-        "mkdirSync `recursive` must be the literal `true`",
-      );
+      throw new CodegenError((prop.value).pos, true, "mkdirSync `recursive` must be the literal `true`");
     }
   }
 
   private emitNodeFsMkdirSync(expr: CallExpr): string {
     this.checkNodeFsMkdirSyncArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
     return `topaz_fs_mkdir_p(${path})`;
   }
 
@@ -7222,64 +7025,43 @@ class Emitter {
   // 1 property だけ。emit/infer 両経路で同じ reject。
   private checkNodeChildProcessExecFileSyncArgs(expr: CallExpr): void {
     if (expr.args.length !== 3) {
-      throw new CodegenError(
-        expr,
-        "execFileSync expects exactly three arguments: (cmd: string, args: string[], { stdio: \"inherit\" })",
-      );
+      throw new CodegenError((expr).pos, true, "execFileSync expects exactly three arguments: (cmd: string, args: string[], { stdio: \"inherit\" })");
     }
-    const cmdArg = expr.args[0]!;
+    const cmdArg = expr.args[0];
     const cmdType = this.inferType(cmdArg);
     if (cmdType.kind !== "string") {
-      throw new CodegenError(
-        cmdArg,
-        `execFileSync cmd argument must be string, got ${typeIdent(cmdType)}`,
-      );
+      throw new CodegenError((cmdArg).pos, true, `execFileSync cmd argument must be string, got ${typeIdent(cmdType)}`);
     }
-    const argsArg = expr.args[1]!;
+    const argsArg = expr.args[1];
     const argsType = this.inferType(argsArg);
-    const expectedArgs = arrayOf(T_STRING)!;
+    const expectedArgs = arrayOf(tString())!;
     if (!typeEq(argsType, expectedArgs)) {
-      throw new CodegenError(
-        argsArg,
-        `execFileSync args argument must be Array<string>, got ${typeIdent(argsType)}`,
-      );
+      throw new CodegenError((argsArg).pos, true, `execFileSync args argument must be Array<string>, got ${typeIdent(argsType)}`);
     }
-    const optsArg = expr.args[2]!;
+    const optsArg = expr.args[2];
     if (optsArg.kind !== "object_lit") {
-      throw new CodegenError(
-        optsArg,
-        "execFileSync options argument must be the literal { stdio: \"inherit\" }",
-      );
+      throw new CodegenError((optsArg).pos, true, "execFileSync options argument must be the literal { stdio: \"inherit\" }");
     }
     if (optsArg.props.length !== 1) {
-      throw new CodegenError(
-        optsArg,
-        "execFileSync options literal must contain exactly one property: { stdio: \"inherit\" }",
-      );
+      throw new CodegenError((optsArg).pos, true, "execFileSync options literal must contain exactly one property: { stdio: \"inherit\" }");
     }
-    const prop = optsArg.props[0]!;
+    const prop = optsArg.props[0];
     if (prop.kind !== "prop_kv" || prop.name !== "stdio") {
-      throw new CodegenError(
-        prop,
-        "execFileSync options property must be `stdio: \"inherit\"`",
-      );
+      throw new CodegenError((prop).pos, true, "execFileSync options property must be `stdio: \"inherit\"`");
     }
     const init = prop.value;
     const initLit = stringLitText(init);
     if (initLit !== "inherit") {
-      throw new CodegenError(
-        init,
-        "execFileSync `stdio` must be the string literal \"inherit\"",
-      );
+      throw new CodegenError((init).pos, true, "execFileSync `stdio` must be the string literal \"inherit\"");
     }
   }
 
   private emitNodeChildProcessExecFileSync(expr: CallExpr): string {
     this.checkNodeChildProcessExecFileSyncArgs(expr);
-    const expectedArgs = arrayOf(T_STRING)!;
+    const expectedArgs = arrayOf(tString())!;
     this.recordArrayMonomorph(expectedArgs);
-    const cmd = this.emitWithExpected(expr.args[0]!, T_STRING);
-    const args = this.emitWithExpected(expr.args[1]!, expectedArgs);
+    const cmd = this.emitWithExpected(expr.args[0], tString());
+    const args = this.emitWithExpected(expr.args[1], expectedArgs);
     return `topaz_child_exec_inherit(${cmd}, ${args})`;
   }
 
@@ -7290,24 +7072,18 @@ class Emitter {
   // 構築するので POSIX 寄りに固定。
   private checkNodeUrlFileURLToPathArgs(expr: CallExpr): void {
     if (expr.args.length !== 1) {
-      throw new CodegenError(
-        expr,
-        "fileURLToPath expects exactly one argument: (url: string)",
-      );
+      throw new CodegenError((expr).pos, true, "fileURLToPath expects exactly one argument: (url: string)");
     }
-    const urlArg = expr.args[0]!;
+    const urlArg = expr.args[0];
     const urlType = this.inferType(urlArg);
     if (urlType.kind !== "string") {
-      throw new CodegenError(
-        urlArg,
-        `fileURLToPath argument must be string, got ${typeIdent(urlType)}`,
-      );
+      throw new CodegenError((urlArg).pos, true, `fileURLToPath argument must be string, got ${typeIdent(urlType)}`);
     }
   }
 
   private emitNodeUrlFileURLToPath(expr: CallExpr): string {
     this.checkNodeUrlFileURLToPathArgs(expr);
-    const url = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const url = this.emitWithExpected(expr.args[0], tString());
     return `topaz_url_file_url_to_path(${url})`;
   }
 
@@ -7319,14 +7095,14 @@ class Emitter {
       return `topaz_process_exit(0)`;
     }
     if (expr.args.length !== 1) {
-      throw new CodegenError(expr, "process.exit expects at most one argument: (code?: number)");
+      throw new CodegenError((expr).pos, true, "process.exit expects at most one argument: (code?: number)");
     }
-    const arg = expr.args[0]!;
+    const arg = expr.args[0];
     const t = this.inferType(arg);
     if (t.kind !== "number") {
-      throw new CodegenError(arg, `process.exit code must be number, got ${typeIdent(t)}`);
+      throw new CodegenError((arg).pos, true, `process.exit code must be number, got ${typeIdent(t)}`);
     }
-    return `topaz_process_exit(${this.emitWithExpected(arg, T_NUMBER)})`;
+    return `topaz_process_exit(${this.emitWithExpected(arg, tNumber())})`;
   }
 
   // Phase 1.5-6 prep #26: process.{stdout,stderr}.write(s). Exactly one string
@@ -7334,15 +7110,15 @@ class Emitter {
   // returns a backpressure boolean — dropped here).
   private emitProcessStreamWrite(expr: CallExpr, stream: string): string {
     if (expr.args.length !== 1) {
-      throw new CodegenError(expr, `process.${stream}.write expects exactly one argument: (s: string)`);
+      throw new CodegenError((expr).pos, true, `process.${stream}.write expects exactly one argument: (s: string)`);
     }
-    const arg = expr.args[0]!;
+    const arg = expr.args[0];
     const t = this.inferType(arg);
     if (t.kind !== "string") {
-      throw new CodegenError(arg, `process.${stream}.write argument must be string, got ${typeIdent(t)}`);
+      throw new CodegenError((arg).pos, true, `process.${stream}.write argument must be string, got ${typeIdent(t)}`);
     }
     const fn = stream === "stdout" ? "topaz_stdout_write" : "topaz_stderr_write";
-    return `${fn}(${this.emitWithExpected(arg, T_STRING)})`;
+    return `${fn}(${this.emitWithExpected(arg, tString())})`;
   }
 
   // Phase 1.5-6e-2: `import.meta.url` validation / bare-meta rejection now live
@@ -7353,24 +7129,18 @@ class Emitter {
   // (Node の dirname は単項)。emit/infer 両経路で同じ reject。
   private checkNodePathDirnameArgs(expr: CallExpr): void {
     if (expr.args.length !== 1) {
-      throw new CodegenError(
-        expr,
-        "dirname expects exactly one argument: (path: string)",
-      );
+      throw new CodegenError((expr).pos, true, "dirname expects exactly one argument: (path: string)");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `dirname path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `dirname path argument must be string, got ${typeIdent(pathType)}`);
     }
   }
 
   private emitNodePathDirname(expr: CallExpr): string {
     this.checkNodePathDirnameArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
     return `topaz_path_dirname(${path})`;
   }
 
@@ -7379,18 +7149,12 @@ class Emitter {
   // (runtime 側で getcwd フォールバック + 正規化)。
   private checkNodePathResolveArgs(expr: CallExpr): void {
     if (expr.args.length < 1) {
-      throw new CodegenError(
-        expr,
-        "resolve expects at least one argument: (...segments: string[])",
-      );
+      throw new CodegenError((expr).pos, true, "resolve expects at least one argument: (...segments: string[])");
     }
     for (const arg of expr.args) {
       const argType = this.inferType(arg);
       if (argType.kind !== "string") {
-        throw new CodegenError(
-          arg,
-          `resolve segment argument must be string, got ${typeIdent(argType)}`,
-        );
+        throw new CodegenError((arg).pos, true, `resolve segment argument must be string, got ${typeIdent(argType)}`);
       }
     }
   }
@@ -7398,7 +7162,7 @@ class Emitter {
   private emitNodePathResolve(expr: CallExpr): string {
     this.checkNodePathResolveArgs(expr);
     const segs = expr.args
-      .map((a) => this.emitWithExpected(a, T_STRING))
+      .map((a) => this.emitWithExpected(a, tString()))
       .join(", ");
     return `topaz_path_resolve(${expr.args.length}, ${segs})`;
   }
@@ -7408,38 +7172,29 @@ class Emitter {
   // emit/infer 両経路で同じ reject。
   private checkNodePathBasenameArgs(expr: CallExpr): void {
     if (expr.args.length !== 1 && expr.args.length !== 2) {
-      throw new CodegenError(
-        expr,
-        "basename expects one or two arguments: (path: string, ext?: string)",
-      );
+      throw new CodegenError((expr).pos, true, "basename expects one or two arguments: (path: string, ext?: string)");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `basename path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `basename path argument must be string, got ${typeIdent(pathType)}`);
     }
     if (expr.args.length === 2) {
-      const extArg = expr.args[1]!;
+      const extArg = expr.args[1];
       const extType = this.inferType(extArg);
       if (extType.kind !== "string") {
-        throw new CodegenError(
-          extArg,
-          `basename ext argument must be string, got ${typeIdent(extType)}`,
-        );
+        throw new CodegenError((extArg).pos, true, `basename ext argument must be string, got ${typeIdent(extType)}`);
       }
     }
   }
 
   private emitNodePathBasename(expr: CallExpr): string {
     this.checkNodePathBasenameArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
     if (expr.args.length === 1) {
       return `topaz_path_basename(${path})`;
     }
-    const ext = this.emitWithExpected(expr.args[1]!, T_STRING);
+    const ext = this.emitWithExpected(expr.args[1], tString());
     return `topaz_path_basename_ext(${path}, ${ext})`;
   }
 
@@ -7447,24 +7202,18 @@ class Emitter {
   // Node の path.posix.extname と同じシグネチャ。emit/infer 両経路で同じ reject。
   private checkNodePathExtnameArgs(expr: CallExpr): void {
     if (expr.args.length !== 1) {
-      throw new CodegenError(
-        expr,
-        "extname expects exactly one argument: (path: string)",
-      );
+      throw new CodegenError((expr).pos, true, "extname expects exactly one argument: (path: string)");
     }
-    const pathArg = expr.args[0]!;
+    const pathArg = expr.args[0];
     const pathType = this.inferType(pathArg);
     if (pathType.kind !== "string") {
-      throw new CodegenError(
-        pathArg,
-        `extname path argument must be string, got ${typeIdent(pathType)}`,
-      );
+      throw new CodegenError((pathArg).pos, true, `extname path argument must be string, got ${typeIdent(pathType)}`);
     }
   }
 
   private emitNodePathExtname(expr: CallExpr): string {
     this.checkNodePathExtnameArgs(expr);
-    const path = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const path = this.emitWithExpected(expr.args[0], tString());
     return `topaz_path_extname(${path})`;
   }
 
@@ -7475,10 +7224,7 @@ class Emitter {
     for (const arg of expr.args) {
       const argType = this.inferType(arg);
       if (argType.kind !== "string") {
-        throw new CodegenError(
-          arg,
-          `join segment argument must be string, got ${typeIdent(argType)}`,
-        );
+        throw new CodegenError((arg).pos, true, `join segment argument must be string, got ${typeIdent(argType)}`);
       }
     }
   }
@@ -7486,7 +7232,7 @@ class Emitter {
   private emitNodePathJoin(expr: CallExpr): string {
     this.checkNodePathJoinArgs(expr);
     const segs = expr.args
-      .map((a) => this.emitWithExpected(a, T_STRING))
+      .map((a) => this.emitWithExpected(a, tString()))
       .join(", ");
     if (expr.args.length === 0) {
       return `topaz_path_join(0)`;
@@ -7499,53 +7245,38 @@ class Emitter {
   // and infer-side reject in lockstep (mirrors checkNodeFsReadFileSyncArgs).
   private checkParseIntArgs(expr: CallExpr): void {
     if (expr.args.length !== 2) {
-      throw new CodegenError(
-        expr,
-        "parseInt expects exactly two arguments: (s: string, radix: number)",
-      );
+      throw new CodegenError((expr).pos, true, "parseInt expects exactly two arguments: (s: string, radix: number)");
     }
-    const sType = this.inferType(expr.args[0]!);
+    const sType = this.inferType(expr.args[0]);
     if (sType.kind !== "string") {
-      throw new CodegenError(
-        expr.args[0]!,
-        `parseInt first argument must be string, got ${typeIdent(sType)}`,
-      );
+      throw new CodegenError((expr.args[0]).pos, true, `parseInt first argument must be string, got ${typeIdent(sType)}`);
     }
-    const rType = this.inferType(expr.args[1]!);
+    const rType = this.inferType(expr.args[1]);
     if (rType.kind !== "number") {
-      throw new CodegenError(
-        expr.args[1]!,
-        `parseInt radix argument must be number, got ${typeIdent(rType)}`,
-      );
+      throw new CodegenError((expr.args[1]).pos, true, `parseInt radix argument must be number, got ${typeIdent(rType)}`);
     }
   }
 
   private emitParseInt(expr: CallExpr): string {
     this.checkParseIntArgs(expr);
-    const s = this.emitWithExpected(expr.args[0]!, T_STRING);
-    const radix = this.emitWithExpected(expr.args[1]!, T_NUMBER);
+    const s = this.emitWithExpected(expr.args[0], tString());
+    const radix = this.emitWithExpected(expr.args[1], tNumber());
     return `topaz_parse_int(${s}, ${radix})`;
   }
 
   private checkParseFloatArgs(expr: CallExpr): void {
     if (expr.args.length !== 1) {
-      throw new CodegenError(
-        expr,
-        "parseFloat expects exactly one argument: (s: string)",
-      );
+      throw new CodegenError((expr).pos, true, "parseFloat expects exactly one argument: (s: string)");
     }
-    const sType = this.inferType(expr.args[0]!);
+    const sType = this.inferType(expr.args[0]);
     if (sType.kind !== "string") {
-      throw new CodegenError(
-        expr.args[0]!,
-        `parseFloat argument must be string, got ${typeIdent(sType)}`,
-      );
+      throw new CodegenError((expr.args[0]).pos, true, `parseFloat argument must be string, got ${typeIdent(sType)}`);
     }
   }
 
   private emitParseFloat(expr: CallExpr): string {
     this.checkParseFloatArgs(expr);
-    const s = this.emitWithExpected(expr.args[0]!, T_STRING);
+    const s = this.emitWithExpected(expr.args[0], tString());
     return `topaz_parse_float(${s})`;
   }
 
@@ -7556,46 +7287,37 @@ class Emitter {
     const method = callee.name;
     if (method === "charCodeAt") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "String.charCodeAt expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "String.charCodeAt expects exactly one argument");
       }
-      const argType = this.inferType(expr.args[0]!);
+      const argType = this.inferType(expr.args[0]);
       if (argType.kind !== "number") {
-        throw new CodegenError(
-          expr.args[0]!,
-          `String.charCodeAt argument must be number, got ${typeIdent(argType)}`,
-        );
+        throw new CodegenError((expr.args[0]).pos, true, `String.charCodeAt argument must be number, got ${typeIdent(argType)}`);
       }
-      return T_NUMBER;
+      return tNumber();
     }
     if (method === "slice") {
       if (expr.args.length > 2) {
-        throw new CodegenError(expr, "String.slice expects at most two arguments");
+        throw new CodegenError((expr).pos, true, "String.slice expects at most two arguments");
       }
       for (const arg of expr.args) {
         const at = this.inferType(arg);
         if (at.kind !== "number") {
-          throw new CodegenError(
-            arg,
-            `String.slice argument must be number, got ${typeIdent(at)}`,
-          );
+          throw new CodegenError((arg).pos, true, `String.slice argument must be number, got ${typeIdent(at)}`);
         }
       }
-      return T_STRING;
+      return tString();
     }
     if (method === "startsWith" || method === "endsWith") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, `String.${method} expects exactly one argument`);
+        throw new CodegenError((expr).pos, true, `String.${method} expects exactly one argument`);
       }
-      const argType = this.inferType(expr.args[0]!);
+      const argType = this.inferType(expr.args[0]);
       if (argType.kind !== "string") {
-        throw new CodegenError(
-          expr.args[0]!,
-          `String.${method} argument must be string, got ${typeIdent(argType)}`,
-        );
+        throw new CodegenError((expr.args[0]).pos, true, `String.${method} argument must be string, got ${typeIdent(argType)}`);
       }
-      return T_BOOLEAN;
+      return tBoolean();
     }
-    throw new CodegenError(callee, `unsupported method '.${method}' on topaz_string`);
+    throw new CodegenError((callee).pos, true, `unsupported method '.${method}' on topaz_string`);
   }
 
   private emitMapMethodCall(
@@ -7610,32 +7332,32 @@ class Emitter {
     const base = this.emitExpression(callee.receiver);
     if (method === "set") {
       if (expr.args.length !== 2) {
-        throw new CodegenError(expr, "Map.set expects exactly two arguments");
+        throw new CodegenError((expr).pos, true, "Map.set expects exactly two arguments");
       }
       // emitWithExpected enables class -> interface coercion for the value
       // when V is an interface; keys are still scalar so this is a no-op for
       // them, but the helper handles both uniformly.
-      const ke = this.emitWithExpected(expr.args[0]!, k);
-      const ve = this.emitWithExpected(expr.args[1]!, v);
+      const ke = this.emitWithExpected(expr.args[0], k);
+      const ve = this.emitWithExpected(expr.args[1], v);
       return `topaz_map_${name}_set(${base}, ${ke}, ${ve})`;
     }
     if (method === "get") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Map.get expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Map.get expects exactly one argument");
       }
-      return `topaz_map_${name}_get(${base}, ${this.emitWithExpected(expr.args[0]!, k)})`;
+      return `topaz_map_${name}_get(${base}, ${this.emitWithExpected(expr.args[0], k)})`;
     }
     if (method === "has") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Map.has expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Map.has expects exactly one argument");
       }
-      return `topaz_map_${name}_has(${base}, ${this.emitWithExpected(expr.args[0]!, k)})`;
+      return `topaz_map_${name}_has(${base}, ${this.emitWithExpected(expr.args[0], k)})`;
     }
     if (method === "delete") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Map.delete expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Map.delete expects exactly one argument");
       }
-      return `topaz_map_${name}_delete(${base}, ${this.emitWithExpected(expr.args[0]!, k)})`;
+      return `topaz_map_${name}_delete(${base}, ${this.emitWithExpected(expr.args[0], k)})`;
     }
     // Phase 1.5-3.5g-iterator: `.values()` / `.keys()` now yield an Iterator<T>
     // value — a fat pointer struct allocated on the arena. The for-of dispatch
@@ -7644,23 +7366,20 @@ class Emitter {
     // via for-of (which uses the while-form lowering instead).
     if (method === "values") {
       if (expr.args.length !== 0) {
-        throw new CodegenError(expr, "Map.values takes no arguments");
+        throw new CodegenError((expr).pos, true, "Map.values takes no arguments");
       }
       return this.emitIterConstruction(callee.receiver, baseType, "map_values", v, "value");
     }
     if (method === "keys") {
       if (expr.args.length !== 0) {
-        throw new CodegenError(expr, "Map.keys takes no arguments");
+        throw new CodegenError((expr).pos, true, "Map.keys takes no arguments");
       }
       return this.emitIterConstruction(callee.receiver, baseType, "map_keys", k, "key");
     }
     if (method === "entries") {
-      throw new CodegenError(
-        callee,
-        "Map.entries() is only allowed as the right-hand side of `for (const [k, v] of m.entries())` (binding to a value is unsupported)",
-      );
+      throw new CodegenError((callee).pos, true, "Map.entries() is only allowed as the right-hand side of `for (const [k, v] of m.entries())` (binding to a value is unsupported)");
     }
-    throw new CodegenError(callee, `unsupported method '.${method}' on ${typeIdent(baseType)}`);
+    throw new CodegenError((callee).pos, true, `unsupported method '.${method}' on ${typeIdent(baseType)}`);
   }
 
   private emitClassMethodCall(
@@ -7673,9 +7392,9 @@ class Emitter {
     const method = cls.methods.get(mname);
     if (!method) {
       if (cls.fields.has(mname)) {
-        throw new CodegenError(callee, `'${mname}' is a field, not a method, on class '${cls.name}'`);
+        throw new CodegenError((callee).pos, true, `'${mname}' is a field, not a method, on class '${cls.name}'`);
       }
-      throw new CodegenError(callee, `class '${cls.name}' has no method '${mname}'`);
+      throw new CodegenError((callee).pos, true, `class '${cls.name}' has no method '${mname}'`);
     }
     const base = this.emitExpression(callee.receiver);
     const argParts = [
@@ -7695,9 +7414,9 @@ class Emitter {
     const sig = iface.methods.get(mname);
     if (!sig) {
       if (iface.fields.has(mname)) {
-        throw new CodegenError(callee, `'${mname}' is a field, not a method, on interface '${iface.name}'`);
+        throw new CodegenError((callee).pos, true, `'${mname}' is a field, not a method, on interface '${iface.name}'`);
       }
-      throw new CodegenError(callee, `interface '${iface.name}' has no method '${mname}'`);
+      throw new CodegenError((callee).pos, true, `interface '${iface.name}' has no method '${mname}'`);
     }
     const id = this.tmpCounter++;
     const tmp = `__topaz_ib_${id}`;
@@ -7720,38 +7439,35 @@ class Emitter {
     const base = this.emitExpression(callee.receiver);
     if (method === "add") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Set.add expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Set.add expects exactly one argument");
       }
-      return `topaz_set_${name}_add(${base}, ${this.emitWithExpected(expr.args[0]!, elem)})`;
+      return `topaz_set_${name}_add(${base}, ${this.emitWithExpected(expr.args[0], elem)})`;
     }
     if (method === "has") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Set.has expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Set.has expects exactly one argument");
       }
-      return `topaz_set_${name}_has(${base}, ${this.emitWithExpected(expr.args[0]!, elem)})`;
+      return `topaz_set_${name}_has(${base}, ${this.emitWithExpected(expr.args[0], elem)})`;
     }
     if (method === "delete") {
       if (expr.args.length !== 1) {
-        throw new CodegenError(expr, "Set.delete expects exactly one argument");
+        throw new CodegenError((expr).pos, true, "Set.delete expects exactly one argument");
       }
-      return `topaz_set_${name}_delete(${base}, ${this.emitWithExpected(expr.args[0]!, elem)})`;
+      return `topaz_set_${name}_delete(${base}, ${this.emitWithExpected(expr.args[0], elem)})`;
     }
     // Phase 1.5-3.5g-iterator: Set.values() / Set.keys() yield an Iterator<T>;
     // both share `set_values` semantics (Set yields elem for either, matching
     // JS), so we always pass source="set_values" + field="key".
     if (method === "values" || method === "keys") {
       if (expr.args.length !== 0) {
-        throw new CodegenError(expr, `Set.${method} takes no arguments`);
+        throw new CodegenError((expr).pos, true, `Set.${method} takes no arguments`);
       }
       return this.emitIterConstruction(callee.receiver, baseType, "set_values", elem, "key");
     }
     if (method === "entries") {
-      throw new CodegenError(
-        callee,
-        "Set.entries() is only allowed as the right-hand side of `for (const [a, b] of s.entries())` (binding to a value is unsupported)",
-      );
+      throw new CodegenError((callee).pos, true, "Set.entries() is only allowed as the right-hand side of `for (const [a, b] of s.entries())` (binding to a value is unsupported)");
     }
-    throw new CodegenError(callee, `unsupported method '.${method}' on ${typeIdent(baseType)}`);
+    throw new CodegenError((callee).pos, true, `unsupported method '.${method}' on ${typeIdent(baseType)}`);
   }
 
   // Phase 1.5-3.5d helpers: resolve / lower optional chain accesses.
@@ -7770,10 +7486,7 @@ class Emitter {
     const baseType = this.inferType(receiver);
     const inner = withoutUndefined(baseType);
     if (!inner || typeEq(inner, baseType)) {
-      throw new CodegenError(
-        expr,
-        `optional chain \`?.\` requires a \`T | undefined\` receiver; got ${typeIdent(baseType)}`,
-      );
+      throw new CodegenError((expr).pos, true, `optional chain \`?.\` requires a \`T | undefined\` receiver; got ${typeIdent(baseType)}`);
     }
     return { baseType, inner };
   }
@@ -7788,29 +7501,20 @@ class Emitter {
       const ft = cls.fields.get(fname);
       if (ft) return { baseType, inner, fieldType: ft };
       if (cls.methods.has(fname)) {
-        throw new CodegenError(
-          expr,
-          `method '${fname}' cannot be used as a value (call it with \`?.${fname}()\` instead)`,
-        );
+        throw new CodegenError((expr).pos, true, `method '${fname}' cannot be used as a value (call it with \`?.${fname}()\` instead)`);
       }
-      throw new CodegenError(expr, `class '${cls.name}' has no member '${fname}'`);
+      throw new CodegenError((expr).pos, true, `class '${cls.name}' has no member '${fname}'`);
     }
     if (isInterfaceType(inner)) {
       const iface = this.interfaces.get(interfaceNameOf(inner)!)!;
       const ft = iface.fields.get(fname);
       if (ft) return { baseType, inner, fieldType: ft };
       if (iface.methods.has(fname)) {
-        throw new CodegenError(
-          expr,
-          `method '${fname}' cannot be used as a value (call it with \`?.${fname}()\` instead)`,
-        );
+        throw new CodegenError((expr).pos, true, `method '${fname}' cannot be used as a value (call it with \`?.${fname}()\` instead)`);
       }
-      throw new CodegenError(expr, `interface '${iface.name}' has no member '${fname}'`);
+      throw new CodegenError((expr).pos, true, `interface '${iface.name}' has no member '${fname}'`);
     }
-    throw new CodegenError(
-      expr,
-      `optional property access \`?.\` is only supported on class / interface receivers (got ${typeIdent(baseType)})`,
-    );
+    throw new CodegenError((expr).pos, true, `optional property access \`?.\` is only supported on class / interface receivers (got ${typeIdent(baseType)})`);
   }
 
   private resolveOptionalMethodSig(
@@ -7823,23 +7527,20 @@ class Emitter {
       const m = cls.methods.get(mname);
       if (m) return { baseType, inner, sig: { params: m.params, returnType: m.returnType } };
       if (cls.fields.has(mname)) {
-        throw new CodegenError(callee, `'${mname}' is a field, not a method, on class '${cls.name}'`);
+        throw new CodegenError((callee).pos, true, `'${mname}' is a field, not a method, on class '${cls.name}'`);
       }
-      throw new CodegenError(callee, `class '${cls.name}' has no method '${mname}'`);
+      throw new CodegenError((callee).pos, true, `class '${cls.name}' has no method '${mname}'`);
     }
     if (isInterfaceType(inner)) {
       const iface = this.interfaces.get(interfaceNameOf(inner)!)!;
       const s = iface.methods.get(mname);
       if (s) return { baseType, inner, sig: { params: s.params, returnType: s.returnType } };
       if (iface.fields.has(mname)) {
-        throw new CodegenError(callee, `'${mname}' is a field, not a method, on interface '${iface.name}'`);
+        throw new CodegenError((callee).pos, true, `'${mname}' is a field, not a method, on interface '${iface.name}'`);
       }
-      throw new CodegenError(callee, `interface '${iface.name}' has no method '${mname}'`);
+      throw new CodegenError((callee).pos, true, `interface '${iface.name}' has no method '${mname}'`);
     }
-    throw new CodegenError(
-      callee,
-      `optional method call \`?.\` is only supported on class / interface receivers (got ${typeIdent(baseType)})`,
-    );
+    throw new CodegenError((callee).pos, true, `optional method call \`?.\` is only supported on class / interface receivers (got ${typeIdent(baseType)})`);
   }
 
   private resolveOptionalIndexType(
@@ -7847,12 +7548,9 @@ class Emitter {
   ): { baseType: TopazType; inner: TopazType; elem: TopazType } {
     const { baseType, inner } = this.resolveOptionalReceiver(expr, expr.receiver);
     if (!isArrayType(inner)) {
-      throw new CodegenError(
-        expr,
-        `optional index access \`?.[i]\` is only supported on Array receivers (got ${typeIdent(baseType)})`,
-      );
+      throw new CodegenError((expr).pos, true, `optional index access \`?.[i]\` is only supported on Array receivers (got ${typeIdent(baseType)})`);
     }
-    this.expectType(expr.index, T_NUMBER);
+    this.expectType(expr.index, tNumber());
     return { baseType, inner, elem: arrayElem(inner)! };
   }
 
@@ -7879,7 +7577,7 @@ class Emitter {
       // class / array / map / set: pointer-sentinel
       isAbsent = `${tmp} == NULL`;
     }
-    const resultType = makeUnion([args.accessType, T_UNDEFINED]);
+    const resultType = makeUnion([args.accessType, tUndefined()]);
     const absentStr = this.emitUndefinedLiteral(resultType, args.anchor);
     const presentRaw = args.emitPresent(tmp);
     const presentStr = this.applyCoercion(presentRaw, args.accessType, resultType, args.anchor);
@@ -7927,13 +7625,10 @@ class Emitter {
   ): string {
     const { baseType, inner, sig } = this.resolveOptionalMethodSig(callee);
     if (expr.args.length !== sig.params.length) {
-      throw new CodegenError(
-        expr,
-        `${typeIdent(inner)}.${callee.name} expects ${sig.params.length} argument(s), got ${expr.args.length}`,
-      );
+      throw new CodegenError((expr).pos, true, `${typeIdent(inner)}.${callee.name} expects ${sig.params.length} argument(s), got ${expr.args.length}`);
     }
     const baseStr = this.emitExpression(callee.receiver);
-    const argStrs = expr.args.map((a, i) => this.emitWithExpected(a, sig.params[i]!.type));
+    const argStrs = expr.args.map((a, i) => this.emitWithExpected(a, sig.params[i].type));
     const mname = callee.name;
     return this.lowerOptionalChain({
       baseType,
@@ -7955,19 +7650,19 @@ class Emitter {
   }
 
   private inferType(expr: Expr): TopazType {
-    if (expr.kind === "num_lit") return T_NUMBER;
-    if (expr.kind === "bool_lit") return T_BOOLEAN;
+    if (expr.kind === "num_lit") return tNumber();
+    if (expr.kind === "bool_lit") return tBoolean();
     if (expr.kind === "this_expr") {
       if (!this.currentClass) {
-        throw new CodegenError(expr, "`this` is only valid inside class methods or constructors");
+        throw new CodegenError((expr).pos, true, "`this` is only valid inside class methods or constructors");
       }
       return classOf(this.currentClass);
     }
     if (expr.kind === "str_lit") {
-      return T_STRING;
+      return tString();
     }
-    if (expr.kind === "undefined_lit") return T_UNDEFINED;
-    if (expr.kind === "import_meta_url") return T_STRING;
+    if (expr.kind === "undefined_lit") return tUndefined();
+    if (expr.kind === "import_meta_url") return tString();
     // Phase 1.5-3.5e: an arrow's type is built from its param + return
     // annotations. Without contextual typing we require all annotations; a
     // contextual call site (emitWithExpected) feeds the expected type
@@ -7984,19 +7679,16 @@ class Emitter {
       for (const sub of expr.subs) {
         const t = this.inferType(sub.expr);
         if (t.kind !== "number" && t.kind !== "boolean" && t.kind !== "string") {
-          throw new CodegenError(
-            sub.expr,
-            `template literal substitution must be number / boolean / string, got ${typeIdent(t)}`,
-          );
+          throw new CodegenError((sub.expr).pos, true, `template literal substitution must be number / boolean / string, got ${typeIdent(t)}`);
         }
       }
-      return T_STRING;
+      return tString();
     }
     if (expr.kind === "paren_expr") return this.inferType(expr.inner);
     // Phase 1.5-6 prep #25: a ternary's type is the common type of its two
     // branches, each inferred under the narrowing the condition implies.
     if (expr.kind === "ternary_expr") {
-      this.expectType(expr.cond, T_BOOLEAN);
+      this.expectType(expr.cond, tBoolean());
       const nTrue = this.extractNarrowing(expr.cond, true);
       const nFalse = this.extractNarrowing(expr.cond, false);
       return this.conditionalResultType(expr, nTrue, nFalse);
@@ -8006,10 +7698,7 @@ class Emitter {
     // so the error surfaces at the literal site instead of inside a deeper
     // emitExpression fallthrough.
     if (expr.kind === "object_lit") {
-      throw new CodegenError(
-        expr,
-        "object literal expression requires a contextually typed anonymous-class target (annotate the binding / return type)",
-      );
+      throw new CodegenError((expr).pos, true, "object literal expression requires a contextually typed anonymous-class target (annotate the binding / return type)");
     }
     if (expr.kind === "ident") {
       const local = this.scope.lookup(expr.name);
@@ -8026,11 +7715,11 @@ class Emitter {
         const fnType: TopazType = { kind: "fn", params: sig.params, returnType: sig.returnType };
         return fnType;
       }
-      throw new CodegenError(expr, `unknown identifier '${expr.name}'`);
+      throw new CodegenError((expr).pos, true, `unknown identifier '${expr.name}'`);
     }
     if (expr.kind === "prop_access" && expr.optional) {
       const { fieldType } = this.resolveOptionalFieldType(expr);
-      return makeUnion([fieldType, T_UNDEFINED]);
+      return makeUnion([fieldType, tUndefined()]);
     }
     // Phase 1.5-6 prep #26: `process.argv` types as Array<string>. Short-circuit
     // before inferType(expr.receiver) would trip on the synthetic `process`.
@@ -8040,35 +7729,26 @@ class Emitter {
       expr.receiver.name === "process"
     ) {
       if (expr.name === "argv") {
-        return arrayOf(T_STRING)!;
+        return arrayOf(tString())!;
       }
-      throw new CodegenError(
-        expr,
-        `unsupported \`process.${expr.name}\` as a value (only \`process.argv\`; \`process.exit\` / \`process.stdout.write\` / \`process.stderr.write\` are call-only)`,
-      );
+      throw new CodegenError((expr).pos, true, `unsupported \`process.${expr.name}\` as a value (only \`process.argv\`; \`process.exit\` / \`process.stdout.write\` / \`process.stderr.write\` are call-only)`);
     }
     if (expr.kind === "prop_access") {
       const baseType = this.inferType(expr.receiver);
       if (baseType.kind === "union") {
-        throw new CodegenError(
-          expr,
-          `cannot access '.${expr.name}' on union type ${typeIdent(baseType)} — narrow it first with \`if (x !== undefined)\``,
-        );
+        throw new CodegenError((expr).pos, true, `cannot access '.${expr.name}' on union type ${typeIdent(baseType)} - narrow it first with \`if (x !== undefined)\``);
       }
       // Phase 1.5-3f: unknown values (catch payload) need `instanceof` to
       // be readable. Surfacing the error here so identifier-level access
       // gets a clear hint instead of a generic "unsupported property" trip.
       if (baseType.kind === "unknown") {
-        throw new CodegenError(
-          expr,
-          `cannot access '.${expr.name}' on \`unknown\` — narrow it first with \`if (x instanceof ClassName)\``,
-        );
+        throw new CodegenError((expr).pos, true, `cannot access '.${expr.name}' on \`unknown\` - narrow it first with \`if (x instanceof ClassName)\``);
       }
       // Phase 1.5-3e: dunion exposes only the discriminator field; everything
       // else requires narrowing via `switch (d.kind)`.
       if (baseType.kind === "dunion") {
         if (expr.name === baseType.discriminator) {
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #18: a field present on every variant with one
         // identical type is a "common field" — TS lets you read it without
@@ -8076,19 +7756,16 @@ class Emitter {
         // variants). emit dispatches on the variant tag to pick the right cast.
         const common = this.dunionCommonFieldType(baseType, expr.name);
         if (common) return common;
-        throw new CodegenError(
-          expr,
-          `cannot access '.${expr.name}' on discriminated union ${typeIdent(baseType)} — narrow it first with \`switch (x.${baseType.discriminator})\``,
-        );
+        throw new CodegenError((expr).pos, true, `cannot access '.${expr.name}' on discriminated union ${typeIdent(baseType)} - narrow it first with \`switch (x.${baseType.discriminator})\``);
       }
       if (baseType.kind === "string" && expr.name === "length") {
-        return T_NUMBER;
+        return tNumber();
       }
       if (isArrayType(baseType) && expr.name === "length") {
-        return T_NUMBER;
+        return tNumber();
       }
       if ((isMapType(baseType) || isSetType(baseType)) && expr.name === "size") {
-        return T_NUMBER;
+        return tNumber();
       }
       if (isClassType(baseType)) {
         const cls = this.classes.get(classNameOf(baseType)!)!;
@@ -8097,89 +7774,68 @@ class Emitter {
           // A string-literal field (e.g. a discriminator) read off a concrete
           // instance yields a runtime `topaz_string`; widen to `string` for
           // consumption so console.log / template / concat dispatch correctly.
-          // This mirrors the dunion-discriminator read above (returns T_STRING)
+          // This mirrors the dunion-discriminator read above (returns tString())
           // — both surface the same value. Now reachable because initializer
           // narrowing (`const c: Circle | Square = new Circle(...)`) hands later
           // reads the concrete class rather than the union. Coercing the read
           // back into an expected string-literal stays (correctly) rejected.
-          if (fieldType.kind === "string_literal") return T_STRING;
+          if (fieldType.kind === "string_literal") return tString();
           return fieldType;
         }
         if (cls.methods.has(expr.name)) {
-          throw new CodegenError(
-            expr,
-            `method '${expr.name}' cannot be used as a value (call it instead)`,
-          );
+          throw new CodegenError((expr).pos, true, `method '${expr.name}' cannot be used as a value (call it instead)`);
         }
-        throw new CodegenError(
-          expr,
-          `class '${cls.name}' has no member '${expr.name}'`,
-        );
+        throw new CodegenError((expr).pos, true, `class '${cls.name}' has no member '${expr.name}'`);
       }
       if (isInterfaceType(baseType)) {
         const iface = this.interfaces.get(interfaceNameOf(baseType)!)!;
         const f = iface.fields.get(expr.name);
         if (f) return f;
         if (iface.methods.has(expr.name)) {
-          throw new CodegenError(
-            expr,
-            `method '${expr.name}' cannot be used as a value (call it instead)`,
-          );
+          throw new CodegenError((expr).pos, true, `method '${expr.name}' cannot be used as a value (call it instead)`);
         }
-        throw new CodegenError(
-          expr,
-          `interface '${iface.name}' has no member '${expr.name}'`,
-        );
+        throw new CodegenError((expr).pos, true, `interface '${iface.name}' has no member '${expr.name}'`);
       }
-      throw new CodegenError(
-        expr,
-        `unsupported property access '.${expr.name}' on ${typeIdent(baseType)}`,
-      );
+      throw new CodegenError((expr).pos, true, `unsupported property access '.${expr.name}' on ${typeIdent(baseType)}`);
     }
     if (expr.kind === "elem_access" && expr.optional) {
       const { elem } = this.resolveOptionalIndexType(expr);
-      return makeUnion([elem, T_UNDEFINED]);
+      return makeUnion([elem, tUndefined()]);
     }
     if (expr.kind === "elem_access") {
       const baseType = this.inferType(expr.receiver);
       const elem = arrayElem(baseType);
       if (!elem) {
-        throw new CodegenError(expr, `index access is only supported on Array (got ${typeIdent(baseType)})`);
+        throw new CodegenError((expr).pos, true, `index access is only supported on Array (got ${typeIdent(baseType)})`);
       }
-      this.expectType(expr.index, T_NUMBER);
+      this.expectType(expr.index, tNumber());
       return elem;
     }
     if (expr.kind === "array_lit") {
       if (expr.elems.length === 0) {
-        throw new CodegenError(
-          expr,
-          "cannot infer element type of empty array literal; add an `Array<T>` annotation",
-        );
+        throw new CodegenError((expr).pos, true, "cannot infer element type of empty array literal; add an `Array<T>` annotation");
       }
       // Phase 1.5-3.5h-spread: infer elem from first element (spread -> source's
       // elem, fixed -> its type). Subsequent elements are validated by emit-time
       // type checks; inferType only needs the elem to look up the monomorph.
-      const first = expr.elems[0]!;
+      const first = expr.elems[0];
       let elem: TopazType;
       if (first.kind === "spread") {
         const srcType = this.inferType(first.expr);
         if (!isArrayType(srcType)) {
-          throw new CodegenError(
-            first.expr,
-            `spread source in array literal must be an Array<T>, got ${typeIdent(srcType)}`,
-          );
+          throw new CodegenError((first.expr).pos, true, `spread source in array literal must be an Array<T>, got ${typeIdent(srcType)}`);
         }
         elem = arrayElem(srcType)!;
       } else {
         elem = this.inferType(first.expr);
         for (let i = 1; i < expr.elems.length; i++) {
-          const e = expr.elems[i]!;
+          const e = expr.elems[i];
           if (e.kind !== "spread") this.expectType(e.expr, elem);
         }
       }
       const arr = arrayOf(elem);
       if (!arr) {
-        throw new CodegenError(expr, `no Array monomorph for element type ${typeIdent(elem)}`);
+        throw new CodegenError((expr).pos, true, `no Array monomorph for element type ${typeIdent(elem)}`);
       }
       this.recordArrayMonomorph(arr);
       return arr;
@@ -8194,10 +7850,7 @@ class Emitter {
       const inner = this.inferType(expr.operand);
       const stripped = withoutUndefined(inner);
       if (!stripped || typeEq(stripped, inner)) {
-        throw new CodegenError(
-          expr,
-          `non-null assertion (\`!\`) requires a \`T | undefined\` operand; got ${typeIdent(inner)}`,
-        );
+        throw new CodegenError((expr).pos, true, `non-null assertion (\`!\`) requires a \`T | undefined\` operand; got ${typeIdent(inner)}`);
       }
       // Phase 1.5-6 prep #15: dunion shares iface's fat-struct shape, so `!`
       // works against the `.data == NULL` sentinel.
@@ -8205,10 +7858,7 @@ class Emitter {
         !isScalarType(stripped) && !isReferenceType(stripped)
         && !isInterfaceType(stripped) && stripped.kind !== "dunion"
       ) {
-        throw new CodegenError(
-          expr,
-          `non-null assertion on ${typeIdent(inner)} is unsupported`,
-        );
+        throw new CodegenError((expr).pos, true, `non-null assertion on ${typeIdent(inner)} is unsupported`);
       }
       return stripped;
     }
@@ -8216,24 +7866,24 @@ class Emitter {
       switch (expr.op) {
         case "-":
         case "+":
-          this.expectType(expr.operand, T_NUMBER);
-          return T_NUMBER;
+          this.expectType(expr.operand, tNumber());
+          return tNumber();
         case "!":
-          this.expectType(expr.operand, T_BOOLEAN);
-          return T_BOOLEAN;
+          this.expectType(expr.operand, tBoolean());
+          return tBoolean();
         case "++":
         case "--":
           this.checkAssignTarget(expr.operand, expr);
-          this.expectType(expr.operand, T_NUMBER);
-          return T_NUMBER;
+          this.expectType(expr.operand, tNumber());
+          return tNumber();
         default:
-          unsupported(expr, "prefix unary operator");
+          throw unsupported(expr, "prefix unary operator");
       }
     }
     if (expr.kind === "postfix_op") {
       this.checkAssignTarget(expr.operand, expr);
-      this.expectType(expr.operand, T_NUMBER);
-      return T_NUMBER;
+      this.expectType(expr.operand, tNumber());
+      return tNumber();
     }
     if (expr.kind === "instanceof_expr") {
       // Phase 1.5-3f: `instanceof` runtime type test for catch payloads.
@@ -8243,24 +7893,15 @@ class Emitter {
       // separate plumbing not in scope for 1.5-3f.
       const lt = this.inferType(expr.lhs);
       if (lt.kind !== "unknown" && !isClassType(lt)) {
-        throw new CodegenError(
-          expr.lhs,
-          `\`instanceof\` requires left side to be \`unknown\` or a class instance (got ${typeIdent(lt)})`,
-        );
+        throw new CodegenError((expr.lhs).pos, true, `\`instanceof\` requires left side to be \`unknown\` or a class instance (got ${typeIdent(lt)})`);
       }
       if (expr.rhs.kind !== "ident") {
-        throw new CodegenError(
-          expr.rhs,
-          "`instanceof` right side must be a class name",
-        );
+        throw new CodegenError((expr.rhs).pos, true, "`instanceof` right side must be a class name");
       }
       if (!this.classes.has(expr.rhs.name)) {
-        throw new CodegenError(
-          expr.rhs,
-          `unknown class '${expr.rhs.name}' on right side of \`instanceof\``,
-        );
+        throw new CodegenError((expr.rhs).pos, true, `unknown class '${expr.rhs.name}' on right side of \`instanceof\``);
       }
-      return T_BOOLEAN;
+      return tBoolean();
     }
     if (expr.kind === "assign_expr") {
       const op = expr.op;
@@ -8273,17 +7914,17 @@ class Emitter {
       if (op === "+=") {
         const lt = this.inferType(expr.target);
         if (lt.kind === "string") {
-          this.expectType(expr.value, T_STRING);
-          return T_STRING;
+          this.expectType(expr.value, tString());
+          return tString();
         }
-        this.expectType(expr.target, T_NUMBER);
-        this.expectType(expr.value, T_NUMBER);
-        return T_NUMBER;
+        this.expectType(expr.target, tNumber());
+        this.expectType(expr.value, tNumber());
+        return tNumber();
       }
       // "-=", "*=", "/=", "%="
-      this.expectType(expr.target, T_NUMBER);
-      this.expectType(expr.value, T_NUMBER);
-      return T_NUMBER;
+      this.expectType(expr.target, tNumber());
+      this.expectType(expr.value, tNumber());
+      return tNumber();
     }
     if (expr.kind === "bin_op") {
       const kind = expr.op;
@@ -8291,42 +7932,39 @@ class Emitter {
         case "+": {
           const lt = this.inferType(expr.lhs);
           if (lt.kind === "string") {
-            this.expectType(expr.rhs, T_STRING);
-            return T_STRING;
+            this.expectType(expr.rhs, tString());
+            return tString();
           }
-          this.expectType(expr.lhs, T_NUMBER);
-          this.expectType(expr.rhs, T_NUMBER);
-          return T_NUMBER;
+          this.expectType(expr.lhs, tNumber());
+          this.expectType(expr.rhs, tNumber());
+          return tNumber();
         }
         case "-":
         case "*":
         case "/":
         case "%":
-          this.expectType(expr.lhs, T_NUMBER);
-          this.expectType(expr.rhs, T_NUMBER);
-          return T_NUMBER;
+          this.expectType(expr.lhs, tNumber());
+          this.expectType(expr.rhs, tNumber());
+          return tNumber();
         case "<":
         case "<=":
         case ">":
         case ">=":
-          this.expectType(expr.lhs, T_NUMBER);
-          this.expectType(expr.rhs, T_NUMBER);
-          return T_BOOLEAN;
+          this.expectType(expr.lhs, tNumber());
+          this.expectType(expr.rhs, tNumber());
+          return tBoolean();
         case "===":
         case "!==": {
           const lt = this.inferType(expr.lhs);
           const rt = this.inferType(expr.rhs);
           if (!typesOverlap(lt, rt)) {
-            throw new CodegenError(
-              expr,
-              `type mismatch: cannot compare ${typeIdent(lt)} === ${typeIdent(rt)} (no common variant)`,
-            );
+            throw new CodegenError((expr).pos, true, `type mismatch: cannot compare ${typeIdent(lt)} === ${typeIdent(rt)} (no common variant)`);
           }
-          return T_BOOLEAN;
+          return tBoolean();
         }
         case "&&":
         case "||": {
-          this.expectType(expr.lhs, T_BOOLEAN);
+          this.expectType(expr.lhs, tBoolean());
           // Phase 1.5-6 prep #19: `&&`'s right operand runs only when the left
           // is true, so it sees the left's positive narrowing; `||`'s right
           // runs when the left is false and sees the negative narrowing.
@@ -8336,21 +7974,18 @@ class Emitter {
             this.scope.push();
             try {
               this.scope.narrow(n.name, n.type);
-              this.expectType(expr.rhs, T_BOOLEAN);
+              this.expectType(expr.rhs, tBoolean());
             } finally {
               this.scope.pop();
             }
           } else {
-            this.expectType(expr.rhs, T_BOOLEAN);
+            this.expectType(expr.rhs, tBoolean());
           }
-          return T_BOOLEAN;
+          return tBoolean();
         }
         case "==":
         case "!=":
-          throw new CodegenError(
-            expr,
-            "loose equality (== / !=) is unsupported; use === / !==",
-          );
+          throw new CodegenError((expr).pos, true, "loose equality (== / !=) is unsupported; use === / !==");
         case "??": {
           // Phase 1.5-3.5c: `a ?? b` requires `a: T | undefined`. The result
           // is T when the RHS is T, or T | undefined when the RHS is itself
@@ -8359,10 +7994,7 @@ class Emitter {
           const lt = this.inferType(expr.lhs);
           const inner = withoutUndefined(lt);
           if (!inner || typeEq(inner, lt)) {
-            throw new CodegenError(
-              expr,
-              `\`??\` requires the left operand to be \`T | undefined\`; got ${typeIdent(lt)}`,
-            );
+            throw new CodegenError((expr).pos, true, `\`??\` requires the left operand to be \`T | undefined\`; got ${typeIdent(lt)}`);
           }
           // Phase 1.5-6 prep #15: dunion shares iface's fat-struct shape, so
           // `??` can use the `.data == NULL` sentinel as the fallback gate.
@@ -8370,21 +8002,15 @@ class Emitter {
             !isScalarType(inner) && !isReferenceType(inner)
             && !isInterfaceType(inner) && inner.kind !== "dunion"
           ) {
-            throw new CodegenError(
-              expr,
-              `\`??\` on ${typeIdent(lt)} is unsupported`,
-            );
+            throw new CodegenError((expr).pos, true, `\`??\` on ${typeIdent(lt)} is unsupported`);
           }
           const rt = this.inferType(expr.rhs);
           if (this.isAssignableTo(rt, inner)) return inner;
           if (this.isAssignableTo(rt, lt)) return lt;
-          throw new CodegenError(
-            expr.rhs,
-            `\`??\` right operand has type ${typeIdent(rt)}; expected ${typeIdent(inner)} or ${typeIdent(lt)}`,
-          );
+          throw new CodegenError((expr.rhs).pos, true, `\`??\` right operand has type ${typeIdent(rt)}; expected ${typeIdent(inner)} or ${typeIdent(lt)}`);
         }
         default:
-          unsupported(expr, "binary operator");
+          throw unsupported(expr, "binary operator");
       }
     }
     if (expr.kind === "call_expr") {
@@ -8393,13 +8019,10 @@ class Emitter {
       // method's return type widened to `R | undefined`.
       if (callee.kind === "prop_access" && callee.optional) {
         const { sig } = this.resolveOptionalMethodSig(callee);
-        return makeUnion([sig.returnType, T_UNDEFINED]);
+        return makeUnion([sig.returnType, tUndefined()]);
       }
       if (expr.optional) {
-        throw new CodegenError(
-          expr,
-          "optional call `f?.()` is unsupported (only `a?.b`, `a?.b()`, and `a?.[i]` are supported)",
-        );
+        throw new CodegenError((expr).pos, true, "optional call `f?.()` is unsupported (only `a?.b`, `a?.b()`, and `a?.[i]` are supported)");
       }
       if (
         callee.kind === "prop_access" &&
@@ -8407,7 +8030,7 @@ class Emitter {
         callee.receiver.name === "console" &&
         (callee.name === "log" || callee.name === "error")
       ) {
-        throw new CodegenError(expr, `console.${callee.name} returns void and cannot be used as a value`);
+        throw new CodegenError((expr).pos, true, `console.${callee.name} returns void and cannot be used as a value`);
       }
       // Phase 1.5-6 prep #26: process.exit returns `never`, process.*.write
       // returns void — neither is usable as a value.
@@ -8417,7 +8040,7 @@ class Emitter {
         callee.receiver.name === "process" &&
         callee.name === "exit"
       ) {
-        throw new CodegenError(expr, "process.exit returns `never` and cannot be used as a value");
+        throw new CodegenError((expr).pos, true, "process.exit returns `never` and cannot be used as a value");
       }
       if (
         callee.kind === "prop_access" &&
@@ -8427,7 +8050,7 @@ class Emitter {
         (callee.receiver.name === "stdout" || callee.receiver.name === "stderr") &&
         callee.name === "write"
       ) {
-        throw new CodegenError(expr, `process.${callee.receiver.name}.write returns void and cannot be used as a value`);
+        throw new CodegenError((expr).pos, true, `process.${callee.receiver.name}.write returns void and cannot be used as a value`);
       }
       // Phase 1.5-6 prep #12: `String.fromCharCode(n)` is recognized
       // syntactically (mirrors emitCall) — the `String` identifier has no
@@ -8444,44 +8067,38 @@ class Emitter {
         if (isArrayType(baseType)) {
           const elem = arrayElem(baseType)!;
           if (callee.name === "push") {
-            throw new CodegenError(expr, "Array.push returns void in this dialect and cannot be used as a value");
+            throw new CodegenError((expr).pos, true, "Array.push returns void in this dialect and cannot be used as a value");
           }
           if (callee.name === "pop") {
             return elem;
           }
           if (callee.name === "map") {
             if (expr.args.length !== 1) {
-              throw new CodegenError(expr, "Array.map expects exactly one argument");
+              throw new CodegenError((expr).pos, true, "Array.map expects exactly one argument");
             }
-            const cb = expr.args[0]!;
+            const cb = expr.args[0];
             const fnType = this.inferCallbackFn(cb, [elem], "Array.map");
             const u = fnType.returnType;
             // Phase 1.5-3.5g-array-fn: fn return type now routes to Array<fn>
             // via recordArrayMonomorph -> arrayFnMonomorphs.
             if (u.kind === "undefined" || (u.kind === "union" && containsUndefined(u))) {
-              throw new CodegenError(
-                cb,
-                `Array.map callback returning ${typeIdent(u)} is unsupported (no Array<T | undefined> monomorph)`,
-              );
+              throw new CodegenError((cb).pos, true, `Array.map callback returning ${typeIdent(u)} is unsupported (no Array<T | undefined> monomorph)`);
             }
             const result = arrayOf(u);
             if (!result) {
-              throw new CodegenError(expr, `Array.map: cannot form Array<${typeIdent(u)}> result`);
+              throw new CodegenError((expr).pos, true, `Array.map: cannot form Array<${typeIdent(u)}> result`);
             }
             this.recordArrayMonomorph(result);
             return result;
           }
           if (callee.name === "slice") {
             if (expr.args.length > 2) {
-              throw new CodegenError(expr, "Array.slice expects at most two arguments");
+              throw new CodegenError((expr).pos, true, "Array.slice expects at most two arguments");
             }
             for (const arg of expr.args) {
               const at = this.inferType(arg);
               if (at.kind !== "number") {
-                throw new CodegenError(
-                  arg,
-                  `Array.slice argument must be number, got ${typeIdent(at)}`,
-                );
+                throw new CodegenError((arg).pos, true, `Array.slice argument must be number, got ${typeIdent(at)}`);
               }
             }
             // dst monomorph is the same as src; no new Array<T> to register.
@@ -8489,14 +8106,14 @@ class Emitter {
           }
           if (callee.name === "includes") {
             if (expr.args.length === 0) {
-              throw new CodegenError(expr, "Array.includes expects exactly one argument");
+              throw new CodegenError((expr).pos, true, "Array.includes expects exactly one argument");
             }
             if (expr.args.length > 1) {
-              throw new CodegenError(expr, "Array.includes `fromIndex` argument is unsupported");
+              throw new CodegenError((expr).pos, true, "Array.includes `fromIndex` argument is unsupported");
             }
             // Side-effect: re-check that `target` matches elem so emit-side
             // and infer-side reject in lockstep.
-            this.emitWithExpected(expr.args[0]!, elem);
+            this.emitWithExpected(expr.args[0], elem);
             // Reject unsupported elem types up-front (mirrors emitArrayMethodCall).
             if (
               elem.kind !== "number" &&
@@ -8505,90 +8122,72 @@ class Emitter {
               !isClassType(elem) &&
               !isInterfaceType(elem)
             ) {
-              throw new CodegenError(
-                expr,
-                `Array.includes is unsupported for element type ${typeIdent(elem)}`,
-              );
+              throw new CodegenError((expr).pos, true, `Array.includes is unsupported for element type ${typeIdent(elem)}`);
             }
-            return T_BOOLEAN;
+            return tBoolean();
           }
           if (callee.name === "filter") {
             if (expr.args.length !== 1) {
-              throw new CodegenError(expr, "Array.filter expects exactly one argument");
+              throw new CodegenError((expr).pos, true, "Array.filter expects exactly one argument");
             }
-            const cb = expr.args[0]!;
+            const cb = expr.args[0];
             const fnType = this.inferCallbackFn(cb, [elem], "Array.filter");
             if (fnType.returnType.kind !== "boolean") {
-              throw new CodegenError(
-                cb,
-                `Array.filter callback must return boolean, got ${typeIdent(fnType.returnType)}`,
-              );
+              throw new CodegenError((cb).pos, true, `Array.filter callback must return boolean, got ${typeIdent(fnType.returnType)}`);
             }
             // dst monomorph is the same as src; no new Array<T> to register.
             return baseType;
           }
           if (callee.name === "join") {
             if (expr.args.length > 1) {
-              throw new CodegenError(expr, "Array.join expects at most one argument");
+              throw new CodegenError((expr).pos, true, "Array.join expects at most one argument");
             }
             if (elem.kind !== "number" && elem.kind !== "boolean" && elem.kind !== "string") {
-              throw new CodegenError(
-                expr,
-                `Array.join is unsupported for element type ${typeIdent(elem)}; only scalar (number / boolean / string) elements are supported`,
-              );
+              throw new CodegenError((expr).pos, true, `Array.join is unsupported for element type ${typeIdent(elem)}; only scalar (number / boolean / string) elements are supported`);
             }
             if (expr.args.length === 1) {
-              const sepType = this.inferType(expr.args[0]!);
+              const sepType = this.inferType(expr.args[0]);
               if (sepType.kind !== "string") {
-                throw new CodegenError(
-                  expr.args[0]!,
-                  `Array.join separator must be string, got ${typeIdent(sepType)}`,
-                );
+                throw new CodegenError((expr.args[0]).pos, true, `Array.join separator must be string, got ${typeIdent(sepType)}`);
               }
             }
             this.recordArrayJoinMonomorph(baseType);
-            return T_STRING;
+            return tString();
           }
-          throw new CodegenError(callee, `unsupported method '.${callee.name}' on ${typeIdent(baseType)}`);
+          throw new CodegenError((callee).pos, true, `unsupported method '.${callee.name}' on ${typeIdent(baseType)}`);
         }
         if (isMapType(baseType)) {
           const v = mapValue(baseType)!;
           const m = callee.name;
           if (m === "set") {
-            throw new CodegenError(expr, "Map.set returns void in this dialect and cannot be used as a value");
+            throw new CodegenError((expr).pos, true, "Map.set returns void in this dialect and cannot be used as a value");
           }
           // Phase 1.5-3c: Map.get returns `V | undefined`. Callers must narrow
           // with `if (x !== undefined)` before using as V; the runtime returns
           // an opt struct for scalar V and a NULL-sentinel pointer / fat
           // pointer for class / iface V.
-          if (m === "get") return makeUnion([v, T_UNDEFINED]);
-          if (m === "has" || m === "delete") return T_BOOLEAN;
+          if (m === "get") return makeUnion([v, tUndefined()]);
+          if (m === "has" || m === "delete") return tBoolean();
           if (m === "values") return { kind: "iter", elem: v };
           if (m === "keys") return { kind: "iter", elem: mapKey(baseType)! };
           if (m === "entries") {
-            throw new CodegenError(
-              callee,
-              "Map.entries() is only allowed as the right-hand side of `for (const [k, v] of m.entries())` (binding to a value is unsupported)",
-            );
+            throw new CodegenError((callee).pos, true, "Map.entries() is only allowed as the right-hand side of `for (const [k, v] of m.entries())` (binding to a value is unsupported)");
           }
-          throw new CodegenError(callee, `unsupported method '.${m}' on ${typeIdent(baseType)}`);
+          throw new CodegenError((callee).pos, true, `unsupported method '.${m}' on ${typeIdent(baseType)}`);
         }
         if (isSetType(baseType)) {
           const m = callee.name;
           if (m === "add") {
-            throw new CodegenError(expr, "Set.add returns void in this dialect and cannot be used as a value");
+            throw new CodegenError((expr).pos, true, "Set.add returns void in this dialect and cannot be used as a value");
           }
-          if (m === "has" || m === "delete") return T_BOOLEAN;
+          if (m === "has" || m === "delete") return tBoolean();
           if (m === "values" || m === "keys") {
             return { kind: "iter", elem: setElem(baseType)! };
           }
           if (m === "entries") {
-            throw new CodegenError(
-              callee,
-              "Set.entries() is only allowed as the right-hand side of `for (const [a, b] of s.entries())` (binding to a value is unsupported)",
-            );
+            throw new CodegenError((callee).pos, true, "Set.entries() is only allowed as the right-hand side of `for (const [a, b] of s.entries())` (binding to a value is unsupported)");
           }
-          throw new CodegenError(callee, `unsupported method '.${m}' on ${typeIdent(baseType)}`);
+          throw new CodegenError((callee).pos, true, `unsupported method '.${m}' on ${typeIdent(baseType)}`);
         }
         if (baseType.kind === "string") {
           return this.inferStringMethodReturn(expr, callee);
@@ -8597,7 +8196,7 @@ class Emitter {
           const cls = this.classes.get(classNameOf(baseType)!)!;
           const method = cls.methods.get(callee.name);
           if (!method) {
-            throw new CodegenError(callee, `class '${cls.name}' has no method '${callee.name}'`);
+            throw new CodegenError((callee).pos, true, `class '${cls.name}' has no method '${callee.name}'`);
           }
           return method.returnType;
         }
@@ -8605,11 +8204,11 @@ class Emitter {
           const iface = this.interfaces.get(interfaceNameOf(baseType)!)!;
           const sig = iface.methods.get(callee.name);
           if (!sig) {
-            throw new CodegenError(callee, `interface '${iface.name}' has no method '${callee.name}'`);
+            throw new CodegenError((callee).pos, true, `interface '${iface.name}' has no method '${callee.name}'`);
           }
           return sig.returnType;
         }
-        throw new CodegenError(callee, `unsupported method '.${callee.name}' on ${typeIdent(baseType)}`);
+        throw new CodegenError((callee).pos, true, `unsupported method '.${callee.name}' on ${typeIdent(baseType)}`);
       }
       if (callee.kind === "ident") {
         // Phase 1.5-6 prep #13: `readFileSync(path, "utf8")` の syntactic
@@ -8618,64 +8217,64 @@ class Emitter {
         // identifier」で fall する。
         if (callee.name === "readFileSync") {
           this.checkNodeFsReadFileSyncArgs(expr);
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #17: existsSync types as boolean.
         if (callee.name === "existsSync") {
           this.checkNodeFsExistsSyncArgs(expr);
-          return T_BOOLEAN;
+          return tBoolean();
         }
         // Phase 1.5-6 prep #19: writeFileSync returns void; reject value use
         // (mirrors Array.push / console.log).
         if (callee.name === "writeFileSync") {
-          throw new CodegenError(expr, "writeFileSync returns void and cannot be used as a value");
+          throw new CodegenError((expr).pos, true, "writeFileSync returns void and cannot be used as a value");
         }
         // Phase 1.5-6 prep #20: mkdirSync returns void; reject value use.
         if (callee.name === "mkdirSync") {
-          throw new CodegenError(expr, "mkdirSync returns void and cannot be used as a value");
+          throw new CodegenError((expr).pos, true, "mkdirSync returns void and cannot be used as a value");
         }
         // Phase 1.5-6 prep #18: node:path.dirname / resolve type as string.
         if (callee.name === "dirname") {
           this.checkNodePathDirnameArgs(expr);
-          return T_STRING;
+          return tString();
         }
         if (callee.name === "resolve") {
           this.checkNodePathResolveArgs(expr);
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #21: node:path.basename types as string.
         if (callee.name === "basename") {
           this.checkNodePathBasenameArgs(expr);
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #22: node:path.extname types as string.
         if (callee.name === "extname") {
           this.checkNodePathExtnameArgs(expr);
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #23: node:path.join types as string.
         if (callee.name === "join") {
           this.checkNodePathJoinArgs(expr);
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #24: execFileSync returns void; reject value use
         // (mirrors writeFileSync / mkdirSync).
         if (callee.name === "execFileSync") {
-          throw new CodegenError(expr, "execFileSync returns void and cannot be used as a value");
+          throw new CodegenError((expr).pos, true, "execFileSync returns void and cannot be used as a value");
         }
         // Phase 1.5-6 prep #25: node:url.fileURLToPath types as string.
         if (callee.name === "fileURLToPath") {
           this.checkNodeUrlFileURLToPathArgs(expr);
-          return T_STRING;
+          return tString();
         }
         // Phase 1.5-6 prep #16: parseInt / parseFloat both type as number.
         if (callee.name === "parseInt") {
           this.checkParseIntArgs(expr);
-          return T_NUMBER;
+          return tNumber();
         }
         if (callee.name === "parseFloat") {
           this.checkParseFloatArgs(expr);
-          return T_NUMBER;
+          return tNumber();
         }
         if (this.genericFunctions.has(callee.name)) {
           const resolved = this.resolveGenericCall(callee, expr)!;
@@ -8687,64 +8286,64 @@ class Emitter {
         // its declared return type.
         const calleeType = this.inferType(callee);
         if (calleeType.kind === "fn") return calleeType.returnType;
-        throw new CodegenError(callee, `unknown function '${callee.name}'`);
+        throw new CodegenError((callee).pos, true, `unknown function '${callee.name}'`);
       }
       // Phase 1.5-3.5e: any other expression that types as a fn value.
       const ct = this.inferType(callee);
       if (ct.kind === "fn") return ct.returnType;
-      unsupported(callee, "call target");
+      throw unsupported(callee, "call target");
     }
     if (expr.kind === "new_expr") {
       if (expr.callee.kind !== "ident") {
-        throw new CodegenError(expr, "only `new Map<K, V>()` and `new Set<T>()` are supported");
+        throw new CodegenError((expr).pos, true, "only `new Map<K, V>()` and `new Set<T>()` are supported");
       }
       const name = expr.callee.name;
       if (name === "Map") {
         if (expr.typeArgs.length !== 2) {
-          throw new CodegenError(expr, "Map<K, V> requires exactly two type arguments");
+          throw new CodegenError((expr).pos, true, "Map<K, V> requires exactly two type arguments");
         }
-        const k = this.typeFromAnnotation(expr.typeArgs[0]!, expr, g_currentModule!);
-        const v = this.typeFromAnnotation(expr.typeArgs[1]!, expr, g_currentModule!);
+        const k = this.typeFromAnnotation(expr.typeArgs[0], expr, this.currentTypeModule!);
+        const v = this.typeFromAnnotation(expr.typeArgs[1], expr, this.currentTypeModule!);
         const t = mapOf(k, v);
-        if (!t) throw new CodegenError(expr, `no Map monomorph for key=${typeIdent(k)}, value=${typeIdent(v)}`);
+        if (!t) throw new CodegenError((expr).pos, true, `no Map monomorph for key=${typeIdent(k)}, value=${typeIdent(v)}`);
         this.recordMapMonomorph(t);
         return t;
       }
       if (name === "Set") {
         if (expr.typeArgs.length !== 1) {
-          throw new CodegenError(expr, "Set<T> requires exactly one type argument");
+          throw new CodegenError((expr).pos, true, "Set<T> requires exactly one type argument");
         }
-        const elem = this.typeFromAnnotation(expr.typeArgs[0]!, expr, g_currentModule!);
+        const elem = this.typeFromAnnotation(expr.typeArgs[0], expr, this.currentTypeModule!);
         const t = setOf(elem);
-        if (!t) throw new CodegenError(expr, `no Set monomorph for element type ${typeIdent(elem)}`);
+        if (!t) throw new CodegenError((expr).pos, true, `no Set monomorph for element type ${typeIdent(elem)}`);
         this.recordSetMonomorph(t);
         return t;
       }
       if (this.genericClasses.has(name)) {
-        return this.instantiateGenericClass(name, expr.typeArgs, expr, g_currentModule!);
+        return this.instantiateGenericClass(name, expr.typeArgs, expr, this.currentTypeModule!);
       }
       if (this.classes.has(name)) {
         if (expr.typeArgs.length > 0) {
-          throw new CodegenError(expr, `class '${name}' takes no type arguments`);
+          throw new CodegenError((expr).pos, true, `class '${name}' takes no type arguments`);
         }
         return classOf(name);
       }
       if (this.interfaces.has(name)) {
-        throw new CodegenError(expr, `cannot \`new\` an interface '${name}'; instantiate an implementing class instead`);
+        throw new CodegenError((expr).pos, true, `cannot \`new\` an interface '${name}'; instantiate an implementing class instead`);
       }
-      throw new CodegenError(expr, `\`new ${name}\` is unsupported`);
+      throw new CodegenError((expr).pos, true, `\`new ${name}\` is unsupported`);
     }
-    unsupported(expr, "expression");
+    throw unsupported(expr, "expression");
   }
 
-  private checkAssignTarget(target: Expr, anchor: Expr | { pos: number }): void {
+  private checkAssignTarget(target: Expr, anchor: Expr): void {
     if (target.kind === "ident") {
       const b = this.scope.lookup(target.name);
       if (!b) {
-        throw new CodegenError(target, `unknown identifier '${target.name}'`);
+        throw new CodegenError((target).pos, true, `unknown identifier '${target.name}'`);
       }
       if (b.isConst) {
-        throw new CodegenError(anchor, `cannot assign to const '${target.name}'`);
+        throw new CodegenError((anchor).pos, true, `cannot assign to const '${target.name}'`);
       }
       return;
     }
@@ -8753,7 +8352,7 @@ class Emitter {
       // assignment mutates through the pointer and is always allowed.
       const baseType = this.inferType(target.receiver);
       if (!isArrayType(baseType)) {
-        throw new CodegenError(target, `index assignment is only supported on Array (got ${typeIdent(baseType)})`);
+        throw new CodegenError((target).pos, true, `index assignment is only supported on Array (got ${typeIdent(baseType)})`);
       }
       return;
     }
@@ -8762,16 +8361,16 @@ class Emitter {
       // `base` once in C. We still restrict the base to side-effect-free forms
       // so that a future lowering swap doesn't surprise anyone.
       if (!this.isSafeLvalueBase(target.receiver)) {
-        throw new CodegenError(target, "property assignment requires a simple base (identifier, `this`, or chained property access)");
+        throw new CodegenError((target).pos, true, "property assignment requires a simple base (identifier, `this`, or chained property access)");
       }
       const baseType = this.inferType(target.receiver);
       if (isInterfaceType(baseType)) {
         const iface = this.interfaces.get(interfaceNameOf(baseType)!)!;
         if (!iface.fields.has(target.name)) {
           if (iface.methods.has(target.name)) {
-            throw new CodegenError(target, `cannot assign to method '${target.name}'`);
+            throw new CodegenError((target).pos, true, `cannot assign to method '${target.name}'`);
           }
-          throw new CodegenError(target, `interface '${iface.name}' has no field '${target.name}'`);
+          throw new CodegenError((target).pos, true, `interface '${iface.name}' has no field '${target.name}'`);
         }
         return;
       }
@@ -8779,21 +8378,21 @@ class Emitter {
       // dunion, but a write would have to pick a variant (the field sits at a
       // variant-specific offset), so narrowing is required first.
       if (baseType.kind === "dunion") {
-        throw new CodegenError(target, `cannot assign to '.${target.name}' on discriminated union ${typeIdent(baseType)} — narrow it first with \`switch (x.${baseType.discriminator})\``);
+        throw new CodegenError((target).pos, true, `cannot assign to '.${target.name}' on discriminated union ${typeIdent(baseType)} - narrow it first with \`switch (x.${baseType.discriminator})\``);
       }
       if (!isClassType(baseType)) {
-        throw new CodegenError(target, `property assignment is only supported on class instances or interface values (got ${typeIdent(baseType)})`);
+        throw new CodegenError((target).pos, true, `property assignment is only supported on class instances or interface values (got ${typeIdent(baseType)})`);
       }
       const cls = this.classes.get(classNameOf(baseType)!)!;
       if (!cls.fields.has(target.name)) {
         if (cls.methods.has(target.name)) {
-          throw new CodegenError(target, `cannot assign to method '${target.name}'`);
+          throw new CodegenError((target).pos, true, `cannot assign to method '${target.name}'`);
         }
-        throw new CodegenError(target, `class '${cls.name}' has no field '${target.name}'`);
+        throw new CodegenError((target).pos, true, `class '${cls.name}' has no field '${target.name}'`);
       }
       return;
     }
-    throw new CodegenError(anchor, "assignment target must be an identifier, array index, or property access");
+    throw new CodegenError((anchor).pos, true, "assignment target must be an identifier, array index, or property access");
   }
 
   private isSafeLvalueBase(expr: Expr): boolean {
@@ -8806,7 +8405,7 @@ class Emitter {
 
   private expectType(expr: Expr, expected: TopazType): void {
     // Phase 1.5-3e: string literal types accept a matching string literal
-    // expression directly (inferType returns T_STRING for literals, so the
+    // expression directly (inferType returns tString() for literals, so the
     // assignability check would otherwise fail). Discriminator-field assigns
     // in constructors and discriminated-union case labels both flow through
     // here.
@@ -8823,12 +8422,12 @@ class Emitter {
     if (expr.kind === "arrow_expr" && expected.kind === "fn") {
       const actual = this.inferArrowType(expr, expected);
       if (typeEq(actual, expected)) return;
-      throw new CodegenError(expr, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
+      throw new CodegenError((expr).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
     }
     const actual = this.inferType(expr);
     if (typeEq(actual, expected)) return;
     if (this.isAssignableTo(actual, expected)) return;
-    throw new CodegenError(expr, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
+    throw new CodegenError((expr).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
   }
 
   // Phase 1.4b: class implementing an interface is the only implicit
@@ -8910,10 +8509,7 @@ class Emitter {
       const lit = stringLitText(expr);
       if (lit !== undefined) {
         if (lit !== expected.value) {
-          throw new CodegenError(
-            expr,
-            `type mismatch: expected ${typeIdent(expected)}, got string literal "${lit}"`,
-          );
+          throw new CodegenError((expr).pos, true, `type mismatch: expected ${typeIdent(expected)}, got string literal "${lit}"`);
         }
         return this.emitStringLiteralText(lit, expr);
       }
@@ -8984,17 +8580,11 @@ class Emitter {
           }
         }
         if (!kindProp) {
-          throw new CodegenError(
-            expr,
-            `object literal for ${typeIdent(expected)} must include discriminator property '${disc}: "..."'`,
-          );
+          throw new CodegenError((expr).pos, true, `object literal for ${typeIdent(expected)} must include discriminator property '${disc}: "..."'`);
         }
         const kindValue = stringLitText(kindProp.value);
         if (kindValue === undefined) {
-          throw new CodegenError(
-            kindProp,
-            `discriminator '${disc}' must be a plain string literal to select a ${typeIdent(expected)} variant`,
-          );
+          throw new CodegenError((kindProp).pos, true, `discriminator '${disc}' must be a plain string literal to select a ${typeIdent(expected)} variant`);
         }
         let matchedVariant: string | undefined;
         for (const variantName of expected.variants) {
@@ -9008,26 +8598,17 @@ class Emitter {
           }
         }
         if (!matchedVariant) {
-          throw new CodegenError(
-            kindProp,
-            `no variant of ${typeIdent(expected)} has ${disc}="${kindValue}"`,
-          );
+          throw new CodegenError((kindProp).pos, true, `no variant of ${typeIdent(expected)} has ${disc}="${kindValue}"`);
         }
         if (!this.isAnonClassName(matchedVariant)) {
-          throw new CodegenError(
-            expr,
-            `cannot use object literal for ${typeIdent(expected)} variant '${matchedVariant}' — concrete class variant requires \`new ${matchedVariant}(...)\``,
-          );
+          throw new CodegenError((expr).pos, true, `cannot use object literal for ${typeIdent(expected)} variant '${matchedVariant}' - concrete class variant requires \`new ${matchedVariant}(...)\``);
         }
         const variantType: TopazType = { kind: "class", name: matchedVariant };
         const inner = this.emitWithExpected(expr, variantType);
         return this.applyCoercion(inner, variantType, expected, expr);
       }
       if (!isClassType(expected) || !this.isAnonClassName(classNameOf(expected)!)) {
-        throw new CodegenError(
-          expr,
-          `object literal expression requires a contextually typed anonymous-class target, got ${typeIdent(expected)}`,
-        );
+        throw new CodegenError((expr).pos, true, `object literal expression requires a contextually typed anonymous-class target, got ${typeIdent(expected)}`);
       }
       const className = classNameOf(expected)!;
       const info = this.classes.get(className)!;
@@ -9050,17 +8631,14 @@ class Emitter {
         } else {
           // prop_spread — method shorthand / getter / setter are rejected in
           // convert; spread reaches here.
-          throw new CodegenError(
-            prop,
-            "object literal only supports `name: value` and `name` shorthand properties (no method shorthand, getter / setter, spread)",
-          );
+          throw new CodegenError((prop).pos, true, "object literal only supports `name: value` and `name` shorthand properties (no method shorthand, getter / setter, spread)");
         }
         if (seen.has(fname)) {
-          throw new CodegenError(prop, `duplicate property '${fname}' in object literal`);
+          throw new CodegenError((prop).pos, true, `duplicate property '${fname}' in object literal`);
         }
         seen.add(fname);
         if (!info.fields.has(fname)) {
-          throw new CodegenError(prop, `property '${fname}' does not exist on type ${typeIdent(expected)}`);
+          throw new CodegenError((prop).pos, true, `property '${fname}' does not exist on type ${typeIdent(expected)}`);
         }
         valuesByField.set(fname, valueExpr);
       }
@@ -9071,10 +8649,7 @@ class Emitter {
         (f) => !valuesByField.has(f) && !info.optionalFields.has(f),
       );
       if (missingRequired.length > 0) {
-        throw new CodegenError(
-          expr,
-          `object literal is missing required property: ${missingRequired.join(", ")} (for type ${typeIdent(expected)})`,
-        );
+        throw new CodegenError((expr).pos, true, `object literal is missing required property: ${missingRequired.join(", ")} (for type ${typeIdent(expected)})`);
       }
       const args = info.fieldOrder.map((f) => {
         const fty = info.fields.get(f)!;
@@ -9104,7 +8679,7 @@ class Emitter {
     // call cannot be assigned, passed, returned, or coerced. Surface this at
     // the use site rather than letting cTypeName(void) blow up later.
     if (actual.kind === "void") {
-      throw new CodegenError(expr, `cannot use a \`void\` value (call expression returns void)`);
+      throw new CodegenError((expr).pos, true, `cannot use a \`void\` value (call expression returns void)`);
     }
     const raw = this.emitExpression(expr);
     return this.applyCoercion(raw, actual, expected, expr);
@@ -9121,24 +8696,21 @@ class Emitter {
   // [requiredParamCount, params.length] is rejected with the canonical
   // "expects N got M" message; the caller passes the human-readable name.
   private emitCallArgs(
-    args: readonly Expr[],
-    params: readonly ParamInfo[],
+    args: Array<Expr>,
+    params: Array<ParamInfo>,
     label: string,
     anchor: { pos: number },
   ): string[] {
     const req = requiredParamCount(params);
     if (args.length < req || args.length > params.length) {
       const want = req === params.length ? `${params.length}` : `${req}..${params.length}`;
-      throw new CodegenError(
-        anchor,
-        `${label} expects ${want} argument(s), got ${args.length}`,
-      );
+      throw new CodegenError((anchor).pos, true, `${label} expects ${want} argument(s), got ${args.length}`);
     }
     const out: string[] = [];
     for (let i = 0; i < params.length; i++) {
-      const p = params[i]!;
+      const p = params[i];
       if (i < args.length) {
-        out.push(this.emitWithExpected(args[i]!, p.type));
+        out.push(this.emitWithExpected(args[i], p.type));
       } else {
         out.push(this.emitUndefinedLiteral(p.type, anchor));
       }
@@ -9156,7 +8728,7 @@ class Emitter {
     if (expected.kind === "union" && containsUndefined(expected)) {
       const inner = withoutUndefined(expected);
       if (!inner) {
-        throw new CodegenError(anchor, `cannot lower \`undefined\` for type ${typeIdent(expected)}`);
+        throw new CodegenError((anchor).pos, true, `cannot lower \`undefined\` for type ${typeIdent(expected)}`);
       }
       if (isScalarType(inner)) {
         return `topaz_opt_absent_${inner.kind}`;
@@ -9175,15 +8747,9 @@ class Emitter {
       if (isReferenceType(inner)) {
         return `((${cTypeName(inner)})NULL)`;
       }
-      throw new CodegenError(
-        anchor,
-        `cannot use \`undefined\` for type ${typeIdent(expected)}`,
-      );
+      throw new CodegenError((anchor).pos, true, `cannot use \`undefined\` for type ${typeIdent(expected)}`);
     }
-    throw new CodegenError(
-      anchor,
-      `type mismatch: expected ${typeIdent(expected)}, got undefined`,
-    );
+    throw new CodegenError((anchor).pos, true, `type mismatch: expected ${typeIdent(expected)}, got undefined`);
   }
 
   private applyCoercion(raw: string, actual: TopazType, expected: TopazType, anchor: { pos: number }): string {
@@ -9207,10 +8773,7 @@ class Emitter {
       const iname = interfaceNameOf(expected)!;
       const cname = classNameOf(actual)!;
       if (!this.classImplements(cname, iname)) {
-        throw new CodegenError(
-          anchor,
-          `class '${cname}' does not implement interface '${iname}'`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cname}' does not implement interface '${iname}'`);
       }
       return `((topaz_iface_${iname}){ .data = ${raw}, .vt = &topaz_iface_${iname}_for_${cname}_vt })`;
     }
@@ -9221,10 +8784,7 @@ class Emitter {
     if (expected.kind === "dunion" && isClassType(actual)) {
       const cname = classNameOf(actual)!;
       if (!expected.variants.includes(cname)) {
-        throw new CodegenError(
-          anchor,
-          `class '${cname}' is not a variant of ${typeIdent(expected)}`,
-        );
+        throw new CodegenError((anchor).pos, true, `class '${cname}' is not a variant of ${typeIdent(expected)}`);
       }
       const literal = this.dunionLiteralFor(expected, cname);
       const litExpr = this.encodeStringLiteralCompound(literal);
@@ -9237,11 +8797,11 @@ class Emitter {
     // runtime `.kind` already carries the correct variant tag.
     if (expected.kind === "dunion" && actual.kind === "dunion") {
       if (actual.discriminator !== expected.discriminator) {
-        throw new CodegenError(anchor, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
+        throw new CodegenError((anchor).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
       }
       for (const v of actual.variants) {
         if (!expected.variants.includes(v)) {
-          throw new CodegenError(anchor, `class '${v}' is not a variant of ${typeIdent(expected)}`);
+          throw new CodegenError((anchor).pos, true, `class '${v}' is not a variant of ${typeIdent(expected)}`);
         }
       }
       const id = this.tmpCounter++;
@@ -9253,7 +8813,7 @@ class Emitter {
     if (actual.kind === "string_literal" && expected.kind === "string") {
       return raw;
     }
-    throw new CodegenError(anchor, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
+    throw new CodegenError((anchor).pos, true, `type mismatch: expected ${typeIdent(expected)}, got ${typeIdent(actual)}`);
   }
 
   // Helper for emitting a topaz_string compound literal for an ASCII string
@@ -9264,7 +8824,7 @@ class Emitter {
     for (let i = 0; i < value.length; i++) {
       const c = value.charCodeAt(i);
       if (c >= 0x80) {
-        throw new Error(`encodeStringLiteralCompound: non-ASCII byte in '${value}'`);
+        throw new CodegenError(0, false, `encodeStringLiteralCompound: non-ASCII byte in '${value}'`);
       }
       if (c === 0x22) escaped += '\\"';
       else if (c === 0x5c) escaped += "\\\\";
@@ -9284,7 +8844,6 @@ class Emitter {
   }
 }
 
-export function codegen(sourceFiles: SourceModule | readonly SourceModule[]): string {
-  const files = Array.isArray(sourceFiles) ? (sourceFiles as readonly SourceModule[]) : [sourceFiles as SourceModule];
-  return new Emitter().emit(files);
+export function codegen(sourceFiles: Array<SourceModule>): string {
+  return new Emitter().emit(sourceFiles);
 }

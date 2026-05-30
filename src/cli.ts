@@ -4,19 +4,21 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { codegen } from "./codegen.js";
+import { CodegenError, codegen } from "./codegen.js";
 import { computeLineStarts, LexError } from "./lexer.js";
 import { LoaderError, loadModuleGraph } from "./loader.js";
 import { ParseError } from "./topaz_parser.js";
 
-const USAGE = `usage: topaz <input.ts> [-o <output>] [--emit-c-only]
+function usageText(): string {
+  return `usage: topaz <input.ts> [-o <output>] [--emit-c-only]
 
 options:
   -o, --output <path>   output binary path (default: <input> with .ts stripped)
   --emit-c-only         emit the generated .c next to output and exit (skip cc)
   -h, --help            show this help`;
+}
 
-function die(msg: string): never {
+function die(msg: string): void {
   console.error(`topaz: ${msg}`);
   process.exit(1);
 }
@@ -68,7 +70,7 @@ function parseCliArgs(argv: Array<string>): CliOptions {
       die(`unknown option '${arg}'`);
     }
     if (out.input !== undefined) {
-      die(`expected one input file, got '${out.input}' and '${arg}'`);
+      die(`expected one input file, got duplicate '${arg}'`);
     }
     out.input = arg;
     i = i + 1;
@@ -80,22 +82,31 @@ function main(): void {
   const parsed = parseCliArgs(process.argv);
 
   if (parsed.help) {
-    console.log(USAGE);
+    console.log(usageText());
     return;
   }
   if (parsed.input === undefined) {
-    console.error(USAGE);
+    console.error(usageText());
     process.exit(2);
   }
 
-  const input = resolve(parsed.input);
+  const inputArg = parsed.input;
+  if (inputArg === undefined) {
+    die("expected an input file");
+    return;
+  }
+  const input = resolve(inputArg);
   if (extname(input) !== ".ts") {
     die(`expected a .ts file, got ${input}`);
   }
 
-  const output = parsed.output !== undefined
-    ? resolve(parsed.output)
-    : join(dirname(input), basename(input, ".ts"));
+  let output: string = join(dirname(input), basename(input, ".ts"));
+  if (parsed.output !== undefined) {
+    const outputArg = parsed.output;
+    if (outputArg !== undefined) {
+      output = resolve(outputArg);
+    }
+  }
 
   const cPath = `${output}.c`;
   mkdirSync(dirname(output), { recursive: true });
@@ -126,10 +137,10 @@ function formatSourceError(file: string, pos: number, message: string): string {
   const lineStarts = computeLineStarts(source);
   let lineIndex = 0;
   for (let i = 0; i < lineStarts.length; i++) {
-    if (lineStarts[i]! > pos) break;
+    if (lineStarts[i] > pos) break;
     lineIndex = i;
   }
-  return `${file}:${lineIndex + 1}:${pos - lineStarts[lineIndex]! + 1}: ${message}`;
+  return `${file}:${lineIndex + 1}:${pos - lineStarts[lineIndex] + 1}: ${message}`;
 }
 
 try {
@@ -138,6 +149,7 @@ try {
   if (err instanceof ParseError) die(formatSourceError(err.file, err.pos, err.message));
   if (err instanceof LexError) die(formatSourceError(err.file, err.pos, err.message));
   if (err instanceof LoaderError) die(err.message);
+  if (err instanceof CodegenError) die(err.message);
   if (err instanceof Error) die(err.message);
   throw err;
 }
