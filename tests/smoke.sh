@@ -244,6 +244,11 @@ run_fail_case type_alias_circular_fail examples/type_alias_circular_fail.ts "cir
 run_fail_case type_alias_name_conflict_fail examples/type_alias_name_conflict_fail.ts "type alias 'Foo' collides with a class of the same name"
 run_fail_case type_alias_as_value_fail examples/type_alias_as_value_fail.ts "unknown identifier 'Count'"
 run_case type_alias_recursive $'6\n1\n2\n3\n42\n-42\n42\nnumber\nMap\n2\nnumber\nstring\n30\n70\n1\n16'
+run_case named_recursive_alias_dunion $'9\n11'
+node dist/cli.js examples/named_recursive_alias_dunion.ts --emit-c-only -o build/named_recursive_alias_dunion > /dev/null
+grep -q 'topaz_dunion_Expr' build/named_recursive_alias_dunion.c
+cc -O2 -Iruntime -c build/named_recursive_alias_dunion.c -o build/named_recursive_alias_dunion.o
+echo "PASS [named_recursive_alias_dunion c-shape]"
 run_fail_case type_alias_self_ref_fail examples/type_alias_self_ref_fail.ts "circular type alias 'A'"
 run_fail_case type_alias_array_self_ref_fail examples/type_alias_array_self_ref_fail.ts "circular type alias 'Foo'"
 

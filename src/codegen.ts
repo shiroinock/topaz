@@ -79,7 +79,7 @@ type TopazType =
   | { kind: "set"; elem: TopazType }
   | { kind: "class"; name: string }
   | { kind: "iface"; name: string }
-  | { kind: "dunion"; variants: readonly string[]; discriminator: string }
+  | { kind: "dunion"; variants: readonly string[]; discriminator: string; aliasName?: string }
   | { kind: "union"; variants: readonly TopazType[] }
   | { kind: "fn"; params: readonly ParamInfo[]; returnType: TopazType }
   | { kind: "iter"; elem: TopazType };
@@ -241,6 +241,9 @@ function typeEq(a: TopazType, b: TopazType): boolean {
       return a.name === (b as Extract<TopazType, { kind: "iface" }>).name;
     case "dunion": {
       const bd = b as Extract<TopazType, { kind: "dunion" }>;
+      if (a.aliasName !== undefined || bd.aliasName !== undefined) {
+        return a.aliasName !== undefined && a.aliasName === bd.aliasName;
+      }
       if (a.discriminator !== bd.discriminator) return false;
       if (a.variants.length !== bd.variants.length) return false;
       for (let i = 0; i < a.variants.length; i++) {
@@ -399,6 +402,7 @@ function typeIdent(t: TopazType): string {
     case "iface":
       return `topaz_iface_${t.name}`;
     case "dunion":
+      if (t.aliasName !== undefined) return `topaz_dunion_${t.aliasName}`;
       return `topaz_dunion_${[...t.variants].sort().join("_or_")}`;
     case "union":
       return `topaz_union_${t.variants.map((v) => typeIdent(v).slice("topaz_".length)).join("_or_")}`;
@@ -1135,6 +1139,7 @@ class Emitter {
   private tryMakeDiscriminatedUnion(
     variants: readonly TopazType[],
     anchor: { pos: number },
+    aliasName?: string,
   ): TopazType | undefined {
     if (variants.length < 2) return undefined;
     if (!variants.every((v) => v.kind === "class")) return undefined;
@@ -1157,7 +1162,10 @@ class Emitter {
       classNames.push(name);
     }
     classNames.sort();
-    const d: TopazType = { kind: "dunion", variants: classNames, discriminator };
+    const d: TopazType =
+      aliasName === undefined
+        ? { kind: "dunion", variants: classNames, discriminator }
+        : { kind: "dunion", variants: classNames, discriminator, aliasName };
     this.recordDunionMonomorph(d);
     return d;
   }
@@ -3033,6 +3041,7 @@ class Emitter {
     node: TypeNode | undefined,
     anchor: { pos: number },
     sf: SourceModule,
+    aliasName?: string,
   ): TopazType {
     const savedSf = this.currentTypeModule;
     this.currentTypeModule = sf;
@@ -3062,7 +3071,7 @@ class Emitter {
           this.assertNotVoid(vt, t, "union variant");
           return vt;
         });
-        const dunion = this.tryMakeDiscriminatedUnion(variants, node);
+        const dunion = this.tryMakeDiscriminatedUnion(variants, node, aliasName);
         if (dunion) return dunion;
         return makeUnion(variants);
       }
@@ -3115,7 +3124,12 @@ class Emitter {
             }
             alias.resolving = true;
             try {
-              alias.resolved = this.typeFromAnnotation(alias.body, alias.body, alias.sf);
+              alias.resolved = this.typeFromAnnotation(
+                alias.body,
+                alias.body,
+                alias.sf,
+                alias.recursive ? refName : undefined,
+              );
             } finally {
               alias.resolving = false;
             }
