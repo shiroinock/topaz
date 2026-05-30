@@ -2988,7 +2988,7 @@ class Emitter {
       for (const mname of info.methodOrder) {
         const sig = info.methods.get(mname)!;
         const tail = sig.params.map((p) => `${cTypeName(p.type)} ${p.name}`).join(", ");
-        const params = tail ? `void *self, ${tail}` : "void *self";
+        const params = tail.length > 0 ? `void *self, ${tail}` : "void *self";
         lines.push(`  ${cReturnTypeName(sig.returnType)} (*${mname})(${params});`);
       }
     }
@@ -3060,7 +3060,7 @@ class Emitter {
   // the pre-migration tsc-anchored errors.
   private typeErr(pos: number, message: string): CodegenError {
     const module = this.currentTypeModule;
-    if (!module) return new CodegenError(0, false, message);
+    if (module === undefined) return new CodegenError(0, false, message);
     const loc = codegenPosToLineCol(module, pos);
     return new CodegenError(0, false, `${module.filePath}:${loc.line + 1}:${loc.col + 1}: ${message}`);
   }
@@ -3125,7 +3125,7 @@ class Emitter {
     sf: SourceModule,
     aliasName?: string,
   ): TopazType {
-      if (!node) throw this.typeErr(anchorPos, "type annotation required");
+      if (node === undefined) throw this.typeErr(anchorPos, "type annotation required");
       if (node.kind === "type_void") return tVoid();
       if (node.kind === "type_unknown") return tUnknown();
       // Phase 1.5-3e: string literal type (`kind: "circle"`) for discriminators.
