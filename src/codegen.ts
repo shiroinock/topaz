@@ -3145,7 +3145,7 @@ class Emitter {
       // Phase 1.5-3e: class union with a shared `kind: "literal"` discriminator
       // collapses into a `dunion` (tagged fat pointer) at this site.
       if (node.kind === "type_union") {
-        const variants = node.variants.map((t) => {
+        const variants = node.variants.map((t): TopazType => {
           const vt = this.typeFromAnnotation(t, t.pos, sf);
           this.assertNotVoid(vt, t.pos, "union variant");
           return vt;
