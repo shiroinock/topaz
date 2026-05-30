@@ -3151,14 +3151,14 @@ class Emitter {
           return vt;
         });
         const dunion = this.tryMakeDiscriminatedUnion(variants, node.pos, aliasName);
-        if (dunion) return dunion;
+        if (dunion !== undefined) return dunion;
         return makeUnion(variants);
       }
       if (node.kind === "type_array") {
         const elem = this.typeFromAnnotation(node.elem, node.pos, sf);
         this.assertNotVoid(elem, node.pos, "Array element");
         const arr = arrayOf(elem);
-        if (!arr) {
+        if (arr === undefined) {
           throw this.typeErr(node.pos, `no Array monomorph for element type ${typeIdent(elem)}`);
         }
         this.recordArrayMonomorph(arr);
@@ -3179,11 +3179,12 @@ class Emitter {
         // bare type references like `T` resolve through the substitution. Must
         // come before the class/interface lookup so that a class declared with
         // the same name as a type parameter doesn't shadow the binding.
-        if (this.typeParamScope && this.typeParamScope.has(refName)) {
+        const typeParamScope = this.typeParamScope;
+        if (typeParamScope !== undefined && typeParamScope.has(refName)) {
           if (node.typeArgs.length > 0) {
             throw this.typeErr(node.pos, `type parameter '${refName}' cannot have type arguments`);
           }
-          return this.typeParamScope.get(refName)!;
+          return typeParamScope.get(refName)!;
         }
         // Phase 1.5-6 prep: type alias substitution. Lookup sits between
         // typeParamScope (so a `T` param shadows a same-named alias inside a
@@ -3193,23 +3194,25 @@ class Emitter {
         // `resolving` guards against cycles like `type A = B; type B = A;`.
         {
           const alias = this.typeAliases.get(refName);
-          if (alias) {
+          if (alias !== undefined) {
             if (node.typeArgs.length > 0) {
               throw this.typeErr(node.pos, `type alias '${refName}' takes no type arguments (Phase 1.5-6 prep)`);
             }
-            if (alias.resolved) return alias.resolved;
+            const resolved = alias.resolved;
+            if (resolved !== undefined) return resolved;
             if (alias.resolving) {
               throw this.typeErr(node.pos, `circular type alias '${refName}'`);
             }
             alias.resolving = true;
-            alias.resolved = this.typeFromAnnotation(
+            const aliasResolved = this.typeFromAnnotation(
               alias.body,
               alias.body.pos,
               alias.sf,
               alias.recursive ? refName : undefined,
             );
+            alias.resolved = aliasResolved;
             alias.resolving = false;
-            return alias.resolved;
+            return aliasResolved;
           }
         }
         if (refName === "Array") {
@@ -3219,7 +3222,7 @@ class Emitter {
           const elem = this.typeFromAnnotation(node.typeArgs[0], node.pos, sf);
           this.assertNotVoid(elem, node.pos, "Array element");
           const arr = arrayOf(elem);
-          if (!arr) {
+          if (arr === undefined) {
             throw this.typeErr(node.pos, `no Array monomorph for element type ${typeIdent(elem)}`);
           }
           this.recordArrayMonomorph(arr);
@@ -3234,7 +3237,7 @@ class Emitter {
           const v = this.typeFromAnnotation(node.typeArgs[1], node.pos, sf);
           this.assertNotVoid(v, node.pos, "Map value");
           const m = mapOf(k, v);
-          if (!m) {
+          if (m === undefined) {
             throw this.typeErr(node.pos, `no Map monomorph for key=${typeIdent(k)}, value=${typeIdent(v)}`);
           }
           this.recordMapMonomorph(m);
@@ -3247,7 +3250,7 @@ class Emitter {
           const elem = this.typeFromAnnotation(node.typeArgs[0], node.pos, sf);
           this.assertNotVoid(elem, node.pos, "Set element");
           const s = setOf(elem);
-          if (!s) {
+          if (s === undefined) {
             throw this.typeErr(node.pos, `no Set monomorph for element type ${typeIdent(elem)}`);
           }
           this.recordSetMonomorph(s);
@@ -3458,17 +3461,24 @@ class Emitter {
   // initializer is being typed before the matching declareVar runs the
   // emit path).
   private inferArrowType(arrow: ArrowExpr, expectedType: TopazType | undefined): TopazType {
-    const expectedFn = expectedType && expectedType.kind === "fn" ? expectedType : undefined;
-    if (expectedFn && expectedFn.params.length !== arrow.params.length) {
-      throw new CodegenError((arrow).pos, true, `arrow function arity ${arrow.params.length} does not match expected type ${typeIdent(expectedFn)} (arity ${expectedFn.params.length})`);
+    let expectedFn: FnTopazType | undefined = undefined;
+    let expectedFnLabel = "fn";
+    if (expectedType !== undefined) {
+      if (expectedType.kind === "fn") {
+        expectedFnLabel = typeIdent(expectedType);
+        expectedFn = { kind: "fn", params: expectedType.params, returnType: expectedType.returnType };
+      }
+    }
+    if (expectedFn !== undefined && expectedFn.params.length !== arrow.params.length) {
+      throw new CodegenError((arrow).pos, true, `arrow function arity ${arrow.params.length} does not match expected type ${expectedFnLabel} (arity ${expectedFn.params.length})`);
     }
     const params: ParamInfo[] = [];
     for (let i = 0; i < arrow.params.length; i++) {
       const p = arrow.params[i];
       let pt: TopazType;
-      if (p.type) {
+      if (p.type !== undefined) {
         pt = this.typeFromAnnotation(p.type, p.pos, this.currentTypeModule!);
-      } else if (expectedFn) {
+      } else if (expectedFn !== undefined) {
         pt = expectedFn.params[i].type;
       } else {
         throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
@@ -3476,9 +3486,9 @@ class Emitter {
       params.push({ name: p.name, type: pt, isOptional: false });
     }
     let returnType: TopazType;
-    if (arrow.returnType) {
+    if (arrow.returnType !== undefined) {
       returnType = this.typeFromAnnotation(arrow.returnType, arrow.pos, this.currentTypeModule!);
-    } else if (expectedFn) {
+    } else if (expectedFn !== undefined) {
       returnType = expectedFn.returnType;
     } else {
       throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
@@ -3602,18 +3612,25 @@ class Emitter {
     // types: annotation is mandatory unless the expected fn type can
     // contextually supply them (default / optional / rest / destructuring
     // params are rejected in convert). Names must be unique.
-    const expectedFn = expectedType && expectedType.kind === "fn" ? expectedType : undefined;
-    if (expectedFn && expectedFn.params.length !== arrow.params.length) {
-      throw new CodegenError((arrow).pos, true, `arrow function arity ${arrow.params.length} does not match expected type ${typeIdent(expectedFn)} (arity ${expectedFn.params.length})`);
+    let expectedFn: FnTopazType | undefined = undefined;
+    let expectedFnLabel = "fn";
+    if (expectedType !== undefined) {
+      if (expectedType.kind === "fn") {
+        expectedFnLabel = typeIdent(expectedType);
+        expectedFn = { kind: "fn", params: expectedType.params, returnType: expectedType.returnType };
+      }
+    }
+    if (expectedFn !== undefined && expectedFn.params.length !== arrow.params.length) {
+      throw new CodegenError((arrow).pos, true, `arrow function arity ${arrow.params.length} does not match expected type ${expectedFnLabel} (arity ${expectedFn.params.length})`);
     }
     const params: ParamInfo[] = [];
     const seenNames = new Set<string>();
     for (let i = 0; i < arrow.params.length; i++) {
       const p = arrow.params[i];
       let pt: TopazType;
-      if (p.type) {
+      if (p.type !== undefined) {
         pt = this.typeFromAnnotation(p.type, p.pos, this.currentTypeModule!);
-      } else if (expectedFn) {
+      } else if (expectedFn !== undefined) {
         pt = expectedFn.params[i].type;
       } else {
         throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
@@ -3632,9 +3649,9 @@ class Emitter {
     // Return type: annotation required (we don't infer from body yet) unless
     // an expected fn type supplies it.
     let returnType: TopazType;
-    if (arrow.returnType) {
+    if (arrow.returnType !== undefined) {
       returnType = this.typeFromAnnotation(arrow.returnType, arrow.pos, this.currentTypeModule!);
-    } else if (expectedFn) {
+    } else if (expectedFn !== undefined) {
       returnType = expectedFn.returnType;
     } else {
       throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
