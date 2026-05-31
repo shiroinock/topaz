@@ -10,6 +10,7 @@ import {
   ClassFieldMember,
   ClassMethodMember,
   FunctionParam,
+  ArrowParam,
   Expr,
   Stmt,
   BlockStmt,
@@ -3475,28 +3476,34 @@ class Emitter {
     const params: ParamInfo[] = [];
     for (let i = 0; i < arrow.params.length; i++) {
       const p = arrow.params[i];
-      let pt: TopazType;
-      if (p.type !== undefined) {
-        pt = this.typeFromAnnotation(p.type, p.pos, this.currentTypeModule!);
-      } else if (expectedFn !== undefined) {
-        pt = expectedFn.params[i].type;
-      } else {
-        throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
-      }
+      const pt = this.resolveArrowParamType(p, expectedFn, i);
       params.push({ name: p.name, type: pt, isOptional: false });
     }
-    let returnType: TopazType;
-    if (arrow.returnType !== undefined) {
-      returnType = this.typeFromAnnotation(arrow.returnType, arrow.pos, this.currentTypeModule!);
-    } else if (expectedFn !== undefined) {
-      returnType = expectedFn.returnType;
-    } else {
-      throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
-    }
+    const returnType = this.resolveArrowReturnType(arrow, expectedFn);
     if (returnType.kind === "void") {
       throw new CodegenError((arrow).pos, true, "arrow functions cannot return `void` (Phase 1.5-6 prep)");
     }
     return { kind: "fn", params, returnType };
+  }
+
+  private resolveArrowParamType(p: ArrowParam, expectedFn: FnTopazType | undefined, index: number): TopazType {
+    if (p.type !== undefined) {
+      return this.typeFromAnnotation(p.type, p.pos, this.currentTypeModule!);
+    }
+    if (expectedFn !== undefined) {
+      return expectedFn.params[index].type;
+    }
+    throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
+  }
+
+  private resolveArrowReturnType(arrow: ArrowExpr, expectedFn: FnTopazType | undefined): TopazType {
+    if (arrow.returnType !== undefined) {
+      return this.typeFromAnnotation(arrow.returnType, arrow.pos, this.currentTypeModule!);
+    }
+    if (expectedFn !== undefined) {
+      return expectedFn.returnType;
+    }
+    throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
   }
 
   // Phase 1.5-3.5f: infer the fn type of a callback expression given the
@@ -3524,7 +3531,7 @@ class Emitter {
       for (let i = 0; i < cb.params.length; i++) {
         const p = cb.params[i];
         const pt = paramTypes[i];
-        if (p.type) {
+        if (p.type !== undefined) {
           const annot = this.typeFromAnnotation(p.type, p.pos, this.currentTypeModule!);
           if (!typeEq(annot, pt)) {
             throw new CodegenError((p).pos, true, `${label} callback parameter type ${typeIdent(annot)} does not match expected ${typeIdent(pt)}`);
@@ -3536,24 +3543,30 @@ class Emitter {
         seenNames.add(p.name);
         params.push({ name: p.name, type: pt, isOptional: false });
       }
-      let returnType: TopazType;
-      if (cb.returnType) {
-        returnType = this.typeFromAnnotation(cb.returnType, cb.pos, this.currentTypeModule!);
-      } else if (cb.body.kind === "arrow_expr_body") {
-        // Expression body: push the params into a fresh scope so inferType
-        // can resolve identifier references to them, then pop. We don't
-        // install a closure barrier here — type inference is read-only and
-        // peeking into outer locals doesn't affect the eventual capture
-        // analysis done by emitArrowFunction.
-        this.scope.push();
-        for (const p of params) {
-          this.scope.declare(p.name, p.type, /* isConst */ false);
+      const returnType = ((): TopazType => {
+        if (cb.returnType !== undefined) {
+          return this.typeFromAnnotation(cb.returnType, cb.pos, this.currentTypeModule!);
         }
-        returnType = this.inferType(cb.body.expr);
-        this.scope.pop();
-      } else {
-        throw new CodegenError((cb).pos, true, `block-bodied arrow callback requires an explicit return type annotation`);
-      }
+        const body = cb.body;
+        switch (body.kind) {
+          case "arrow_expr_body":
+            // Expression body: push the params into a fresh scope so inferType
+            // can resolve identifier references to them, then pop. We don't
+            // install a closure barrier here — type inference is read-only and
+            // peeking into outer locals doesn't affect the eventual capture
+            // analysis done by emitArrowFunction.
+            this.scope.push();
+            for (const p of params) {
+              this.scope.declare(p.name, p.type, /* isConst */ false);
+            }
+            const inferredReturnType = this.inferType(body.expr);
+            this.scope.pop();
+            return inferredReturnType;
+          case "arrow_block_body":
+            throw new CodegenError((cb).pos, true, `block-bodied arrow callback requires an explicit return type annotation`);
+        }
+        throw new CodegenError((cb).pos, true, "unknown arrow body kind");
+      })();
       if (returnType.kind === "void") {
         throw new CodegenError((cb).pos, true, `${label} callback cannot return \`void\` (Phase 1.5-6 prep)`);
       }
@@ -3627,14 +3640,7 @@ class Emitter {
     const seenNames = new Set<string>();
     for (let i = 0; i < arrow.params.length; i++) {
       const p = arrow.params[i];
-      let pt: TopazType;
-      if (p.type !== undefined) {
-        pt = this.typeFromAnnotation(p.type, p.pos, this.currentTypeModule!);
-      } else if (expectedFn !== undefined) {
-        pt = expectedFn.params[i].type;
-      } else {
-        throw new CodegenError((p).pos, true, "arrow function parameter requires a type annotation (no contextual type available)");
-      }
+      const pt = this.resolveArrowParamType(p, expectedFn, i);
       this.assertNotVoid(pt, p.pos, "arrow parameter");
       if (pt.kind === "fn") {
         throw new CodegenError((p).pos, true, "nested fn types in arrow parameters are unsupported (Phase 1.5-3.5e)");
@@ -3648,14 +3654,7 @@ class Emitter {
 
     // Return type: annotation required (we don't infer from body yet) unless
     // an expected fn type supplies it.
-    let returnType: TopazType;
-    if (arrow.returnType !== undefined) {
-      returnType = this.typeFromAnnotation(arrow.returnType, arrow.pos, this.currentTypeModule!);
-    } else if (expectedFn !== undefined) {
-      returnType = expectedFn.returnType;
-    } else {
-      throw new CodegenError((arrow).pos, true, "arrow function requires an explicit return type annotation (no contextual type available)");
-    }
+    const returnType = this.resolveArrowReturnType(arrow, expectedFn);
     // Phase 1.5-6 prep: void arrow return types are gated together with fn-
     // type return voidness — the call-site dispatch yields a value, expression
     // body becomes `return <expr>`, and we'd need to special-case both. Keep
