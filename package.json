@@ -4,7 +4,7 @@
   "description": "TypeScript-syntax AOT native compiler",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.27.0",
   "bin": {
     "topaz": "./dist/cli.js"
   },
