@@ -32,6 +32,13 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
+# 配布バイナリの最低 macOS をビルドホストの版に引きずられないよう固定する (ADR 0650)。
+# cc は環境変数を継承するので、self-host の各段のビルドにも効く。
+if [[ "${os}" == "darwin" ]]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+  echo "RELEASE [MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET}]"
+fi
+
 echo "RELEASE [self-host fixed point]"
 pnpm run check:runtime-header
 pnpm run check:runtime-prelude
@@ -44,6 +51,17 @@ mkdir -p "${release_dir}"
 echo "RELEASE [copy ${artifact}]"
 cp build/topaz "${release_path}"
 chmod 0755 "${release_path}"
+
+if [[ "${os}" == "darwin" ]]; then
+  echo "RELEASE [minos ${artifact}]"
+  release_minos=$(otool -l "${release_path}" | awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+  if [[ "${release_minos}" != "${MACOSX_DEPLOYMENT_TARGET}" ]]; then
+    echo "FAIL [release_minos]:" >&2
+    echo "  expected: ${MACOSX_DEPLOYMENT_TARGET}" >&2
+    echo "  got: ${release_minos:-<missing LC_BUILD_VERSION>}" >&2
+    exit 1
+  fi
+fi
 
 echo "RELEASE [smoke ${artifact}]"
 "./${release_path}" --help > /dev/null
