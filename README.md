@@ -2,6 +2,10 @@
 
 [![dept](https://raw.githubusercontent.com/shiroinock/topaz/dept-badge/dept.svg)](https://github.com/shiroinock/topaz/blob/dept-badge/dept.md)
 
+> **Archived (December 2026).** Topaz is no longer developed. It reached self-hosting: the compiler can compile
+> itself into a native binary (see [Native Compiler Artifact](#native-compiler-artifact)). An unfinished rewrite of the
+> code generator from May 2026 is kept on the `archive/codegen-rewrite-2026-05` branch.
+
 Topaz is an AOT native compiler for a deliberately small TypeScript-syntax
 language. It uses TypeScript syntax as the frontend, but it does not try to
 preserve JavaScript semantics: unsupported syntax, module shapes, and package
